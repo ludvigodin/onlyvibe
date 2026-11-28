@@ -32,11 +32,14 @@ npm install
 npm run tauri dev
 ```
 
+On macOS, `npm run tauri` signs each debug binary with a stable identity (your pinned Apple Development cert, or a local `Walkvibe Dev` cert) so Keychain stops re-asking for the OpenAI key after every rebuild. Override with `WALKVIBE_DEV_SIGNING_IDENTITY`.
+
 Optional environment variables:
 
 - `WALKVIBE_OPENAI_MODEL` — override the default OpenAI model.
 - `WALKVIBE_CODE_PROVIDER=fixture` — deterministic offline provider for demos and tests (no network, no key).
 - `WALKVIBE_DISABLE_KEYCHAIN` — keep the API key in memory only.
+- `WALKVIBE_DEV_SIGNING_IDENTITY` — macOS code-signing identity for local `tauri` runs.
 
 ## Test
 
