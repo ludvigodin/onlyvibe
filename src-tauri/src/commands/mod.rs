@@ -344,3 +344,43 @@ pub fn execute_action(
 pub fn check_git() -> Result<String, AppError> {
     git::check_git_available()
 }
+
+#[tauri::command]
+pub fn get_openai_key_status(
+    state: State<'_, AppState>,
+) -> Result<crate::persistence::OpenAiKeyStatus, AppError> {
+    let db = state.db.lock();
+    db.openai_key_status()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetOpenAiKeyArgs {
+    pub api_key: String,
+}
+
+#[tauri::command]
+pub fn set_openai_key(
+    state: State<'_, AppState>,
+    args: SetOpenAiKeyArgs,
+) -> Result<crate::persistence::OpenAiKeyStatus, AppError> {
+    let key = args.api_key.trim();
+    if key.is_empty() {
+        return Err(AppError::msg("OpenAI API key cannot be empty"));
+    }
+    if key.len() < 16 {
+        return Err(AppError::msg("That does not look like a valid OpenAI API key"));
+    }
+    let db = state.db.lock();
+    db.set_setting(Database::SETTING_OPENAI_API_KEY, key)?;
+    db.openai_key_status()
+}
+
+#[tauri::command]
+pub fn clear_openai_key(
+    state: State<'_, AppState>,
+) -> Result<crate::persistence::OpenAiKeyStatus, AppError> {
+    let db = state.db.lock();
+    db.delete_setting(Database::SETTING_OPENAI_API_KEY)?;
+    db.openai_key_status()
+}

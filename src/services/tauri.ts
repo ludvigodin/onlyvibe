@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   CollectResult,
@@ -10,7 +10,35 @@ import type {
   WorldObjectDto,
 } from "../types/game";
 
+function ensureTauri(): void {
+  if (!isTauri()) {
+    throw new Error(
+      "Walkvibe must run inside the desktop app window. Use `npm run tauri dev` (not the browser).",
+    );
+  }
+}
+
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  ensureTauri();
+  try {
+    return await tauriInvoke<T>(cmd, args);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes("invoke") || message.includes("__TAURI")) {
+      throw new Error(
+        "Tauri bridge unavailable. Restart with `npm run tauri dev` and use the app window.",
+      );
+    }
+    throw error instanceof Error ? error : new Error(message);
+  }
+}
+
+export function runningInTauri(): boolean {
+  return isTauri();
+}
+
 export async function pickRepositoryDirectory(): Promise<string | null> {
+  ensureTauri();
   const selected = await open({
     directory: true,
     multiple: false,
@@ -31,6 +59,25 @@ export type StartupSession = {
 
 export async function resumeLastSession(): Promise<StartupSession> {
   return invoke<StartupSession>("resume_last_session");
+}
+
+export type OpenAiKeyStatus = {
+  configured: boolean;
+  hint?: string | null;
+};
+
+export async function getOpenAiKeyStatus(): Promise<OpenAiKeyStatus> {
+  return invoke<OpenAiKeyStatus>("get_openai_key_status");
+}
+
+export async function setOpenAiKey(apiKey: string): Promise<OpenAiKeyStatus> {
+  return invoke<OpenAiKeyStatus>("set_openai_key", {
+    args: { apiKey },
+  });
+}
+
+export async function clearOpenAiKey(): Promise<OpenAiKeyStatus> {
+  return invoke<OpenAiKeyStatus>("clear_openai_key");
 }
 
 export async function openRepository(path: string): Promise<OpenRepositoryResult> {

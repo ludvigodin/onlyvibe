@@ -150,9 +150,17 @@ fn generate_chunk_if_needed(
     let center_x = (chunk_x as f64 + 0.5) * CHUNK_SIZE;
     let center_z = (chunk_z as f64 + 0.5) * CHUNK_SIZE;
     let nearby = db.objects_near(walk_id, center_x, center_z, GENERATION_RADIUS)?;
-    let context: Vec<String> = nearby.iter().map(|o| o.text.clone()).take(10).collect();
-    // Prefer denser sentence clusters around the player.
-    let (generated, _provider) = semantic.generate(seed, &context, 12);
+    let context: Vec<String> = nearby
+        .iter()
+        .filter(|o| o.object_type != "action")
+        .map(|o| o.text.clone())
+        .take(16)
+        .collect();
+    let openai_key = db
+        .get_setting(crate::persistence::Database::SETTING_OPENAI_API_KEY)?
+        .filter(|k| !k.trim().is_empty());
+    let (generated, _provider) =
+        semantic.generate(seed, &context, 12, openai_key.as_deref());
 
     let mut occupied: Vec<(f64, f64)> = nearby
         .iter()

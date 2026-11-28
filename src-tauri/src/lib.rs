@@ -37,6 +37,9 @@ pub fn run() {
             commands::execute_action,
             commands::check_git,
             commands::resume_last_session,
+            commands::get_openai_key_status,
+            commands::set_openai_key,
+            commands::clear_openai_key,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Walkvibe");

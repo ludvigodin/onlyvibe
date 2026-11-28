@@ -541,6 +541,7 @@ impl Database {
 
     pub const SETTING_LAST_REPO_PATH: &'static str = "last_repository_path";
     pub const SETTING_LAST_SESSION_ID: &'static str = "last_session_id";
+    pub const SETTING_OPENAI_API_KEY: &'static str = "openai_api_key";
 
     pub fn get_setting(&self, key: &str) -> AppResult<Option<String>> {
         self.conn
@@ -562,10 +563,42 @@ impl Database {
         Ok(())
     }
 
+    pub fn delete_setting(&self, key: &str) -> AppResult<()> {
+        self.conn
+            .execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     pub fn remember_session(&self, repo_path: &str, session_id: &str) -> AppResult<()> {
         self.set_setting(Self::SETTING_LAST_REPO_PATH, repo_path)?;
         self.set_setting(Self::SETTING_LAST_SESSION_ID, session_id)?;
         Ok(())
+    }
+
+    pub fn openai_key_status(&self) -> AppResult<OpenAiKeyStatus> {
+        let key = self
+            .get_setting(Self::SETTING_OPENAI_API_KEY)?
+            .unwrap_or_default();
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Ok(OpenAiKeyStatus {
+                configured: false,
+                hint: None,
+            });
+        }
+        let hint = if trimmed.len() <= 8 {
+            "••••".to_string()
+        } else {
+            format!(
+                "{}…{}",
+                &trimmed[..4],
+                &trimmed[trimmed.len().saturating_sub(4)..]
+            )
+        };
+        Ok(OpenAiKeyStatus {
+            configured: true,
+            hint: Some(hint),
+        })
     }
 }
 
@@ -577,6 +610,13 @@ pub struct CollectResult {
     pub score: i64,
     pub pending_count: i64,
     pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenAiKeyStatus {
+    pub configured: bool,
+    pub hint: Option<String>,
 }
 
 #[cfg(test)]

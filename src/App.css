@@ -136,6 +136,22 @@ code {
   color: var(--danger);
 }
 
+.status-row .muted {
+  color: var(--muted);
+}
+
+.settings-block {
+  margin-bottom: 1.25rem;
+  padding-bottom: 1.1rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.key-message {
+  margin: 0.75rem 0 0;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
 .step h2 {
   margin: 0 0 0.35rem;
   font-size: 1.15rem;

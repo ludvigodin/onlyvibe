@@ -1,5 +1,12 @@
 import { useEffect, useState } from "react";
-import { checkGit, pickRepositoryDirectory } from "../services/tauri";
+import {
+  checkGit,
+  clearOpenAiKey,
+  getOpenAiKeyStatus,
+  pickRepositoryDirectory,
+  setOpenAiKey,
+  type OpenAiKeyStatus,
+} from "../services/tauri";
 import { useGameStore } from "../stores/gameStore";
 
 export function StartScreen() {
@@ -15,6 +22,10 @@ export function StartScreen() {
   const [gitError, setGitError] = useState<string | null>(null);
   const [seed, setSeed] = useState("walk");
   const [step, setStep] = useState<"pick" | "seed">(repository ? "seed" : "pick");
+  const [openAiStatus, setOpenAiStatus] = useState<OpenAiKeyStatus>({ configured: false });
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [keyMessage, setKeyMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (repository) setStep("seed");
@@ -30,6 +41,9 @@ export function StartScreen() {
         setGitVersion(null);
         setGitError(e instanceof Error ? e.message : String(e));
       });
+    void getOpenAiKeyStatus()
+      .then(setOpenAiStatus)
+      .catch(() => setOpenAiStatus({ configured: false }));
   }, []);
 
   const onPick = async () => {
@@ -41,6 +55,36 @@ export function StartScreen() {
       setStep("seed");
     } catch {
       // store surfaces error
+    }
+  };
+
+  const onSaveKey = async () => {
+    setKeyBusy(true);
+    setKeyMessage(null);
+    try {
+      const status = await setOpenAiKey(apiKeyInput.trim());
+      setOpenAiStatus(status);
+      setApiKeyInput("");
+      setKeyMessage("OpenAI key saved. New chunks will use nearby text for generation.");
+    } catch (e) {
+      setKeyMessage(e instanceof Error ? e.message : String(e));
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
+  const onClearKey = async () => {
+    setKeyBusy(true);
+    setKeyMessage(null);
+    try {
+      const status = await clearOpenAiKey();
+      setOpenAiStatus(status);
+      setApiKeyInput("");
+      setKeyMessage("OpenAI key removed. Falling back to local generation.");
+    } catch (e) {
+      setKeyMessage(e instanceof Error ? e.message : String(e));
+    } finally {
+      setKeyBusy(false);
     }
   };
 
@@ -61,7 +105,54 @@ export function StartScreen() {
           ) : (
             <span className="bad">{gitError ?? "Checking Git…"}</span>
           )}
+          {" · "}
+          {openAiStatus.configured ? (
+            <span className="ok">OpenAI {openAiStatus.hint}</span>
+          ) : (
+            <span className="muted">OpenAI optional</span>
+          )}
         </div>
+
+        <section className="step settings-block">
+          <h2>OpenAI generation</h2>
+          <p>
+            Optional. When set, new text is generated from nearby collected and
+            surrounding text via OpenAI. Stored only on this device.
+          </p>
+          {openAiStatus.configured ? (
+            <p className="repo-meta">
+              Key configured: <strong>{openAiStatus.hint}</strong>
+            </p>
+          ) : null}
+          <input
+            type="password"
+            value={apiKeyInput}
+            onChange={(e) => setApiKeyInput(e.target.value)}
+            placeholder="sk-…"
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <div className="row">
+            {openAiStatus.configured && (
+              <button
+                type="button"
+                className="ghost"
+                disabled={keyBusy}
+                onClick={() => void onClearKey()}
+              >
+                Clear key
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={keyBusy || !apiKeyInput.trim()}
+              onClick={() => void onSaveKey()}
+            >
+              Save key
+            </button>
+          </div>
+          {keyMessage && <p className="key-message">{keyMessage}</p>}
+        </section>
 
         {step === "pick" && (
           <section className="step">
