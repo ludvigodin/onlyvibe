@@ -23,7 +23,15 @@ export type CodeProposalObject = BaseObject & {
   path: string;
   addedLines: number;
   removedLines: number;
-  status: "ready" | "applying" | "stale" | "failed";
+  failReason?: string | null;
+  status:
+    | "ready"
+    | "discussing"
+    | "implementing"
+    | "done"
+    | "applying"
+    | "stale"
+    | "failed";
   collected?: boolean;
 };
 
@@ -109,6 +117,22 @@ export type WorldObjectDto = {
   path?: string | null;
   addedLines?: number | null;
   removedLines?: number | null;
+  failReason?: string | null;
+};
+
+export type RetryFailedResult = {
+  success: boolean;
+  message: string;
+  objectId: string;
+  proposalId: string;
+};
+
+export type DiscardFailedResult = {
+  success: boolean;
+  message: string;
+  objectId: string;
+  proposalId: string;
+  restoredPaths: string[];
 };
 
 export type ApplyProposalResult = {
@@ -162,7 +186,7 @@ export type NearbyWorld = {
 };
 
 export const DEFAULT_CONSTANTS: GameConstants = {
-  speed: 3,
+  speed: 5.5,
   visibilityRadius: 20,
   generationRadius: 40,
   interactionRadius: 1.2,
@@ -171,7 +195,15 @@ export const DEFAULT_CONSTANTS: GameConstants = {
   commitReward: 100,
 };
 
-const PROPOSAL_STATUSES = new Set(["ready", "applying", "stale", "failed"]);
+const PROPOSAL_STATUSES = new Set([
+  "ready",
+  "discussing",
+  "implementing",
+  "done",
+  "applying",
+  "stale",
+  "failed",
+]);
 const ACTION_STATUSES = new Set(["available", "running", "failed"]);
 
 export function normalizeObject(dto: WorldObjectDto): WorldObject | null {
@@ -196,7 +228,7 @@ export function normalizeObject(dto: WorldObjectDto): WorldObject | null {
   if (dto.type === "proposal") {
     const status = dto.status ?? "ready";
     if (!PROPOSAL_STATUSES.has(status)) return null;
-    if (!dto.proposalId || !dto.path) return null;
+    if (!dto.proposalId) return null;
     return {
       id: dto.id,
       type: "proposal",
@@ -206,9 +238,10 @@ export function normalizeObject(dto: WorldObjectDto): WorldObject | null {
       relatedTo: dto.relatedTo ?? [],
       proposalId: dto.proposalId,
       summary: dto.summary ?? "",
-      path: dto.path,
+      path: dto.path ?? "",
       addedLines: dto.addedLines ?? 0,
       removedLines: dto.removedLines ?? 0,
+      failReason: dto.failReason ?? null,
       status: status as CodeProposalObject["status"],
       collected: dto.collected,
     };

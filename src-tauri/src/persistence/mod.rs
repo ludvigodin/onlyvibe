@@ -3,6 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+mod board;
 mod coding;
 pub mod models;
 
@@ -48,7 +49,7 @@ fn require_coding(mode: String, walk: WalkRow) -> AppResult<WalkRow> {
     }
 }
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 pub struct Database {
     conn: Connection,
@@ -96,14 +97,13 @@ impl Database {
         Ok(())
     }
 
-    /// Versioned migrations, each applied once in order: `001_init.sql` (base schema),
-    /// `002_coding.sql` (coding walks) and `003_drop_text_walk_tables.sql` (removes the tables
-    /// that only text-collecting walks used).
+    /// Versioned migrations, each applied once in order.
     fn migrate(&self) -> AppResult<()> {
-        const MIGRATIONS: [(i64, &str); 3] = [
+        const MIGRATIONS: [(i64, &str); 4] = [
             (1, include_str!("../../migrations/001_init.sql")),
             (2, include_str!("../../migrations/002_coding.sql")),
             (3, include_str!("../../migrations/003_drop_text_walk_tables.sql")),
+            (4, include_str!("../../migrations/004_agent_board.sql")),
         ];
         for (version, sql) in MIGRATIONS {
             if self.schema_version()? >= version {

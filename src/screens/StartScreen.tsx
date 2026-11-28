@@ -3,9 +3,11 @@ import {
   checkGit,
   clearOpenAiKey,
   getOpenAiKeyStatus,
+  getOpenCodePreflight,
   pickRepositoryDirectory,
   setOpenAiKey,
   type OpenAiKeyStatus,
+  type OpenCodePreflight,
 } from "../services/tauri";
 import { useGameStore } from "../stores/gameStore";
 
@@ -38,6 +40,7 @@ export function StartScreen() {
   const [consentApply, setConsentApply] = useState(false);
   const [consentCommit, setConsentCommit] = useState(false);
   const [openAiStatus, setOpenAiStatus] = useState<OpenAiKeyStatus>({ configured: false });
+  const [openCodePreflight, setOpenCodePreflight] = useState<OpenCodePreflight | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyMessage, setKeyMessage] = useState<string | null>(null);
@@ -64,6 +67,9 @@ export function StartScreen() {
     void getOpenAiKeyStatus()
       .then(setOpenAiStatus)
       .catch(() => setOpenAiStatus({ configured: false }));
+    void getOpenCodePreflight()
+      .then(setOpenCodePreflight)
+      .catch(() => setOpenCodePreflight({ fixtureMode: false, available: false }));
   }, []);
 
   const projectLabel = useMemo(
@@ -335,11 +341,33 @@ export function StartScreen() {
 
         {step === "connect" && (
           <section className="step">
-            <h1>Connect OpenAI</h1>
+            <h1>Connect</h1>
             <p className="lede">
-              Coding walks use OpenAI to invent the ideas you walk into. Your key stays
-              on this Mac — never in the project.
+              Coding walks use OpenAI to invent ideas and OpenCode to write them when you
+              walk in. Your API key stays on this device — never in the project.
             </p>
+
+            <h2 className="field-label">OpenCode</h2>
+            {openCodePreflight?.fixtureMode ? (
+              <div className="status-pill ok">Fixture mode — OpenCode not required</div>
+            ) : openCodePreflight?.available ? (
+              <div className="status-pill ok">
+                OpenCode found
+                {openCodePreflight.path ? ` · ${openCodePreflight.path}` : ""}
+              </div>
+            ) : (
+              <div className="status-pill muted">OpenCode not found on PATH</div>
+            )}
+            {openCodePreflight && !openCodePreflight.fixtureMode && !openCodePreflight.available && (
+              <p className="banner-inline bad" role="alert">
+                Install the OpenCode CLI on your PATH, or set{" "}
+                <code>ONLYVIBE_OPENCODE</code> to its binary. Walking into ideas will fail
+                until OpenCode is available (unless you use{" "}
+                <code>ONLYVIBE_CODE_PROVIDER=fixture</code>).
+              </p>
+            )}
+
+            <h2 className="field-label">OpenAI</h2>
 
             {openAiStatus.configured ? (
               <div className="status-pill ok">
@@ -395,7 +423,17 @@ export function StartScreen() {
               <button type="button" className="ghost" onClick={goBack}>
                 Back
               </button>
-              <button type="button" onClick={() => setStep("permissions")}>
+              <button
+                type="button"
+                onClick={() => {
+                  void getOpenCodePreflight()
+                    .then(setOpenCodePreflight)
+                    .catch(() =>
+                      setOpenCodePreflight({ fixtureMode: false, available: false }),
+                    );
+                  setStep("permissions");
+                }}
+              >
                 Continue
               </button>
             </div>
@@ -465,6 +503,15 @@ export function StartScreen() {
             <p className="lede">
               Describe what you want to improve. Ideas nearby will follow this intention.
             </p>
+
+            {openCodePreflight &&
+              !openCodePreflight.fixtureMode &&
+              !openCodePreflight.available && (
+                <p className="banner-inline bad" role="alert">
+                  OpenCode is still missing — you can start walking, but applying ideas will
+                  not work until it is installed.
+                </p>
+              )}
 
             <label className="field-label" htmlFor="walk-seed">
               Intention

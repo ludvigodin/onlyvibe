@@ -1,21 +1,12 @@
-//! Journaled application of one proposal to the working tree.
-//!
-//! Sequence (repo lock held, DB only in short transactions):
-//! reconcile -> revalidate -> journal `prepared` (committed BEFORE file IO) -> atomic replace ->
-//! verify -> finalize (+10 points once, revision++, stale others). Anything ambiguous is blocked
-//! and preserved rather than overwritten.
+//! Collect a recommendation: claim task → council → lock paths → implement → ledger.
 
-use super::{check_workspace, context, load_walk_and_repo, reconcile_walk};
+use super::council::{self, MAX_COUNCILS};
+use super::implement;
+use super::{check_workspace, load_walk_and_repo, reconcile_walk};
 use crate::error::{AppError, AppResult};
-use crate::git;
-use crate::persistence::CodeApplicationRow;
 use crate::state::{now_rfc3339, AppState};
-use crate::world::PROPOSAL_REWARD;
 use serde::Serialize;
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write;
-use std::path::Path;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,7 +42,7 @@ impl ApplyResult {
     }
 }
 
-/// Test-only crash simulation: the journal/file state is left exactly as a crash would.
+/// Test-only crash simulation (kept for API compat; unused in council pipeline).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     AfterJournal,
@@ -70,7 +61,7 @@ pub(crate) fn apply_proposal_with(
     state: &AppState,
     session_id: &str,
     object_id: &str,
-    fault: Option<Fault>,
+    _fault: Option<Fault>,
 ) -> AppResult<ApplyResult> {
     let (walk, repo) = load_walk_and_repo(state, session_id)?;
     let proposal = {
@@ -88,25 +79,43 @@ pub(crate) fn apply_proposal_with(
         ));
     }
     let proposal_id = proposal.id.clone();
+    let title = proposal.title.clone();
+    let summary = proposal.summary.clone();
+    let object_id_owned = proposal.object_id.clone();
 
+    // Already finished.
+    if matches!(proposal.status.as_str(), "done" | "applied") {
+        let db = state.db.lock();
+        let mut r = ApplyResult::failure(object_id, "Already completed");
+        r.success = true;
+        r.already_applied = true;
+        r.proposal_id = Some(proposal_id);
+        r.title = Some(title);
+        r.score = Some(walk.score);
+        r.pending_count = Some(db.pending_coding_applications(&walk.id)?);
+        r.workspace_revision = Some(walk.workspace_revision);
+        return Ok(r);
+    }
+
+    // Synchronous council + implement under repo lock for correctness.
     state.with_repo_lock(&repo.path, || {
         let fail = |msg: String| {
             let mut r = ApplyResult::failure(object_id, msg);
             r.proposal_id = Some(proposal_id.clone());
+            r.title = Some(title.clone());
             r
         };
 
-        // 1. Reconcile any unfinished journal first.
         if let Some(msg) = reconcile_walk(state, &walk.id)? {
             return Ok(fail(msg));
         }
 
-        // 2. Re-read authoritative state (auto-repin when HEAD moved and the folder is clean).
         let walk = match super::sync_head_if_clean(state, &walk) {
             Ok(w) => w,
             Err(e) => return Ok(fail(e.to_string())),
         };
-        let (walk, proposal, ledger, open_batches) = {
+
+        let (walk, proposal, ledger, locks, open_batches) = {
             let db = state.db.lock();
             let walk = db
                 .get_walk(&walk.id)?
@@ -115,16 +124,18 @@ pub(crate) fn apply_proposal_with(
                 .get_proposal(&proposal_id)?
                 .ok_or_else(|| AppError::NotFound("proposal not found".into()))?;
             let ledger = db.applied_ledger(&walk.id)?;
+            let locks = db.board_active_lock_paths(&walk.id)?;
             let open = db.open_commit_batches(&walk.id)?;
-            (walk, proposal, ledger, open)
+            (walk, proposal, ledger, locks, open)
         };
-        if proposal.status == "applied" {
+
+        if matches!(proposal.status.as_str(), "done" | "applied") {
             let db = state.db.lock();
-            let mut r = ApplyResult::failure(object_id, "Already applied");
+            let mut r = ApplyResult::failure(object_id, "Already completed");
             r.success = true;
             r.already_applied = true;
-            r.proposal_id = Some(proposal.id.clone());
-            r.title = Some(proposal.title.clone());
+            r.proposal_id = Some(proposal_id.clone());
+            r.title = Some(title.clone());
             r.score = Some(walk.score);
             r.pending_count = Some(db.pending_coding_applications(&walk.id)?);
             r.workspace_revision = Some(walk.workspace_revision);
@@ -132,217 +143,171 @@ pub(crate) fn apply_proposal_with(
         }
         if proposal.status != "ready" || proposal.base_revision != walk.workspace_revision {
             return Ok(fail(format!(
-                "Proposal is {}; new options are being generated",
-                if proposal.status == "ready" { "stale" } else { proposal.status.as_str() }
+                "Recommendation is {}; new options are being generated",
+                if proposal.status == "ready" {
+                    "stale"
+                } else {
+                    proposal.status.as_str()
+                }
             )));
         }
         if !open_batches.is_empty() {
             return Ok(fail(
-                "A commit is pending; walk into Commit before applying more changes".into(),
+                "A commit is pending; walk into Commit before collecting more".into(),
             ));
         }
-
-        // 3. Revalidate checkout, ownership of dirty paths, and the target's before-hash.
-        if let Err(e) = check_workspace(&repo.path, &walk, &ledger) {
+        if let Err(e) = check_workspace(&repo.path, &walk, &ledger, &locks) {
             return Ok(fail(e.to_string()));
         }
-        let root = Path::new(&repo.path);
-        let tracked = git::ls_files_stage(root, Some(&[proposal.path.as_str()]))?;
-        if tracked.len() != 1 || tracked[0].mode != "100644" || tracked[0].stage != "0" {
-            mark(state, &proposal.id, "failed");
-            return Ok(fail(format!("{} is not an ordinary tracked file", proposal.path)));
-        }
-        if !git::paths_with_conversion_attrs(root, &[proposal.path.clone()])?.is_empty() {
-            mark(state, &proposal.id, "failed");
-            return Ok(fail(format!(
-                "{} uses Git filters or conversions, which are unsupported",
-                proposal.path
-            )));
-        }
-        let target = match context::resolve_regular_file(root, &proposal.path) {
-            Ok(t) => t,
+
+        // Claim council slot.
+        let task = {
+            let db = state.db.lock();
+            db.board_claim_task(&walk.id, &proposal_id, "council", MAX_COUNCILS)?
+        };
+        let Some(task) = task else {
+            return Ok(fail(
+                "Too many agents are already working (max 2). Try again shortly.".into(),
+            ));
+        };
+
+        let plan = match council::deliberate(
+            state,
+            &walk.id,
+            &walk.seed,
+            &proposal_id,
+            &title,
+            &summary,
+        ) {
+            Ok(p) => p,
             Err(e) => {
-                mark(state, &proposal.id, "failed");
-                return Ok(fail(e.to_string()));
+                let db = state.db.lock();
+                let _ = db.board_fail_task(&proposal_id, &e.to_string());
+                return Ok(fail(format!("Council failed: {e}")));
             }
         };
-        let current = context::read_regular_file(root, &proposal.path, context::MAX_FILE_BYTES * 2)?;
-        if git::sha256_hex(&current) != proposal.before_hash {
-            mark(state, &proposal.id, "stale");
-            return Ok(fail(format!("{} changed since this proposal was made", proposal.path)));
-        }
 
-        // 4. Journal (committed before any file IO).
-        let app = {
+        // Path locks then implement.
+        if let Err(e) = {
             let db = state.db.lock();
-            db.prepare_application(&walk.id, &proposal.id, &now_rfc3339())?
-        };
-        if fault == Some(Fault::AfterJournal) {
-            return Err(AppError::msg("injected fault after journal"));
-        }
-
-        // 5. Atomic same-directory replacement.
-        if let Err(e) = atomic_replace(&target, &app.after_bytes) {
-            let msg = e.to_string();
-            let _ = reconcile_applications(state, &walk.id);
-            return Ok(fail(format!("Could not write {}: {msg}", proposal.path)));
-        }
-        if fault == Some(Fault::AfterWrite) {
-            return Err(AppError::msg("injected fault after write"));
-        }
-
-        // 6. Verify, then finalize exactly once.
-        let verified = verify_applied(&repo.path, &walk, &ledger, &app);
-        if let Err(e) = verified {
-            let blocked = reconcile_applications(state, &walk.id)?;
-            return Ok(fail(blocked.unwrap_or_else(|| e.to_string())));
-        }
-        let finalized = {
+            db.board_set_task_status(task.id, "implementing")?;
+            db.set_proposal_status(&proposal_id, "implementing", &now_rfc3339())?;
+            db.board_lock_paths(&walk.id, task.id, &plan.paths)
+        } {
             let db = state.db.lock();
-            db.finalize_application(&app.id, PROPOSAL_REWARD, &now_rfc3339())?
+            let _ = db.board_fail_task(&proposal_id, &e.to_string());
+            return Ok(fail(format!("Could not lock paths: {e}")));
+        }
+
+        let allowed: HashSet<String> = plan.paths.iter().cloned().collect();
+        if let Err(e) = implement::write_changes(&repo.path, &walk.seed, &title, &plan) {
+            let err = e.to_string();
+            let db = state.db.lock();
+            let _ = db.board_release_locks(task.id);
+            let _ = db.board_fail_task(&proposal_id, &err);
+            if err == "needs_opencode" {
+                let _ = db.set_generation_status(&walk.id, Some("needs_opencode"));
+                return Ok(fail(err));
+            }
+            return Ok(fail(format!("Implement failed: {err}")));
+        }
+        {
+            let db = state.db.lock();
+            let _ = db.board_post(
+                &walk.id,
+                "implementer",
+                "build",
+                &format!("Wrote changes for: {title}"),
+            );
+        }
+
+        // Council verify: run the project (plan.verify or auto-detected) before awarding.
+        let verified = match super::verify::run(state, &walk.id, &repo.path, &plan) {
+            Ok(v) => v,
+            Err(e) => {
+                let db = state.db.lock();
+                let _ = db.board_release_locks(task.id);
+                let _ = db.board_fail_task(&proposal_id, &e.to_string());
+                return Ok(fail(format!("Verify error: {e}")));
+            }
         };
-        Ok(ApplyResult {
-            success: true,
-            applied: !finalized.already_applied,
-            already_applied: finalized.already_applied,
-            message: format!("Applied: {}", proposal.title),
-            object_id: object_id.to_string(),
-            proposal_id: Some(proposal.id.clone()),
-            title: Some(proposal.title.clone()),
-            points_awarded: finalized.points_awarded,
-            score: Some(finalized.score),
-            pending_count: Some(finalized.pending_count),
-            workspace_revision: Some(finalized.workspace_revision),
-        })
+        if !verified.ok {
+            let db = state.db.lock();
+            let _ = db.board_release_locks(task.id);
+            let _ = db.board_fail_task(&proposal_id, &verified.summary);
+            return Ok(fail(format!(
+                "Project check failed: {}. Agents left the working tree dirty for you to inspect.",
+                verified.summary
+            )));
+        }
+
+        let path_hashes = match implement::snapshot_dirty(&repo.path, &allowed) {
+            Ok(h) => h,
+            Err(e) => {
+                let db = state.db.lock();
+                let _ = db.board_release_locks(task.id);
+                let _ = db.board_fail_task(&proposal_id, &e.to_string());
+                return Ok(fail(format!("Implement failed: {e}")));
+            }
+        };
+
+        let result = implement::finalize(
+            state,
+            &walk.id,
+            &proposal_id,
+            &object_id_owned,
+            &path_hashes,
+            walk.workspace_revision,
+        );
+
+        let db = state.db.lock();
+        let _ = db.board_release_locks(task.id);
+        match result {
+            Ok(finalized) => {
+                let _ = db.board_post(
+                    &walk.id,
+                    "verifier",
+                    "verify",
+                    &format!("Accepted: {title} ({})", verified.summary),
+                );
+                Ok(ApplyResult {
+                    success: true,
+                    applied: !finalized.already_applied,
+                    already_applied: finalized.already_applied,
+                    message: format!("Built + verified: {title}"),
+                    object_id: object_id.to_string(),
+                    proposal_id: Some(proposal_id.clone()),
+                    title: Some(title.clone()),
+                    points_awarded: finalized.points_awarded,
+                    score: Some(finalized.score),
+                    pending_count: Some(finalized.pending_count),
+                    workspace_revision: Some(finalized.workspace_revision),
+                })
+            }
+            Err(e) => {
+                let _ = db.board_fail_task(&proposal_id, &e.to_string());
+                Ok(fail(format!("Implement failed: {e}")))
+            }
+        }
     })
 }
 
-fn mark(state: &AppState, proposal_id: &str, status: &str) {
-    let db = state.db.lock();
-    let _ = db.mark_proposal(proposal_id, status, &now_rfc3339());
-}
-
-fn ledger_with(
-    ledger: &BTreeMap<String, String>,
-    app: &CodeApplicationRow,
-) -> BTreeMap<String, String> {
-    let mut l = ledger.clone();
-    l.insert(app.target_path.clone(), app.after_hash.clone());
-    l
-}
-
-/// After-hash on disk and git status equal to the ledger including this application.
-fn verify_applied(
-    repo_path: &str,
-    walk: &crate::persistence::WalkRow,
-    ledger: &BTreeMap<String, String>,
-    app: &CodeApplicationRow,
-) -> AppResult<()> {
-    check_workspace(repo_path, walk, &ledger_with(ledger, app)).map(|_| ())
-}
-
-/// Atomic same-directory replace of an existing regular file, preserving its permissions.
-/// Temp file is created `create_new`, written, fsynced, and renamed; the parent dir is fsynced.
-pub fn atomic_replace(target: &Path, bytes: &[u8]) -> AppResult<()> {
-    let meta = fs::symlink_metadata(target)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(AppError::UnsafeGitState("target is not a regular file".into()));
-    }
-    let dir = target
-        .parent()
-        .ok_or_else(|| AppError::msg("target has no parent directory"))?;
-    let temp = dir.join(format!(".onlyvibe-tmp-{}", uuid::Uuid::new_v4()));
-
-    let result = (|| -> AppResult<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::set_permissions(&temp, meta.permissions())?;
-
-        // Verify target identity immediately before rename (best effort vs. concurrent writers).
-        let now_meta = fs::symlink_metadata(target)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if now_meta.ino() != meta.ino() || now_meta.dev() != meta.dev() {
-                return Err(AppError::UnsafeGitState(
-                    "target was replaced while writing".into(),
-                ));
-            }
-        }
-        if now_meta.file_type().is_symlink() {
-            return Err(AppError::UnsafeGitState("target became a symlink".into()));
-        }
-        fs::rename(&temp, target)?;
-        #[cfg(unix)]
-        {
-            if let Ok(d) = fs::File::open(dir) {
-                let _ = d.sync_all();
-            }
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        // Only the temp file this call created is removed.
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
-/// Recover `prepared`/`blocked` journals. Caller holds the repo lock.
-///
-/// * file == before-hash and tree consistent -> no write happened: drop journal, proposal ready.
-/// * file == after-hash and tree consistent -> finalize once.
-/// * anything else -> block, preserving bytes and content.
+/// Recover unfinished prepared journals (legacy) and failed mid-council tasks.
 pub fn reconcile_applications(state: &AppState, walk_id: &str) -> AppResult<Option<String>> {
-    let (walk, repo) = load_walk_and_repo(state, walk_id)?;
     let apps = {
         let db = state.db.lock();
         db.unfinished_applications(walk_id)?
     };
-    for app in apps {
-        let ledger = {
-            let db = state.db.lock();
-            db.applied_ledger(walk_id)?
-        };
-        let root = Path::new(&repo.path);
-        let hash = context::read_regular_file(root, &app.target_path, context::MAX_FILE_BYTES * 2)
-            .map(|b| git::sha256_hex(&b));
-        let decision = match hash {
-            Err(e) => Err(format!("cannot read {}: {e}", app.target_path)),
-            Ok(h) if h == app.before_hash => check_workspace(&repo.path, &walk, &ledger)
-                .map(|_| false)
-                .map_err(|e| e.to_string()),
-            Ok(h) if h == app.after_hash => {
-                check_workspace(&repo.path, &walk, &ledger_with(&ledger, &app))
-                    .map(|_| true)
-                    .map_err(|e| e.to_string())
-            }
-            Ok(_) => Err(format!(
-                "{} has unexpected contents; resolve it manually (OnlyVibe kept your file untouched)",
-                app.target_path
-            )),
-        };
+    if !apps.is_empty() {
         let db = state.db.lock();
-        match decision {
-            Ok(true) => {
-                db.finalize_application(&app.id, PROPOSAL_REWARD, &now_rfc3339())?;
-            }
-            Ok(false) => db.abort_prepared_application(&app.id, &now_rfc3339())?,
-            Err(reason) => {
-                let msg = format!("Recovery blocked: {reason}");
-                db.block_application(&app.id, &msg, &now_rfc3339())?;
-                return Ok(Some(msg));
-            }
+        for app in apps {
+            db.abort_prepared_application(&app.id, &now_rfc3339())?;
         }
+    }
+    let db = state.db.lock();
+    let expired = db.board_expire_stale_tasks(walk_id)?;
+    for pid in expired {
+        let _ = db.board_fail_task(&pid, "council lease expired");
     }
     Ok(None)
 }

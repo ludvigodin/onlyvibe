@@ -1,21 +1,26 @@
-//! Walk-to-code core: bounded context -> validated proposals -> journaled apply -> ledger commit.
+//! Walk-to-code core: recommender → council → implement → ledger commit.
 //!
 //! Lock order everywhere: repository lock first, then short SQLite transactions. The database
-//! mutex is never held across Git/file IO or network calls.
+//! mutex is never held across Git/file IO or network calls (except collect, which runs council
+//! under the repo lock for fixture/tests; OpenAI turns release briefly via board-only DB work).
 
 pub mod apply;
 pub mod commit;
+pub mod recovery;
 pub mod context;
-pub mod provider;
+pub mod council;
+pub mod implement;
+pub mod llm;
+pub mod recommender;
+pub mod verify;
 #[cfg(test)]
 mod tests;
 
 use crate::error::{AppError, AppResult};
 use crate::git;
-use crate::persistence::{CodeProposalRow, RepositoryRow, WalkRow};
+use crate::persistence::{RepositoryRow, WalkRow};
 use crate::state::{now_rfc3339, AppState};
 use crate::world;
-use provider::{CodeProvider, FixtureCodeProvider, OpenAiCodeProvider};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -49,13 +54,21 @@ pub struct WorkspaceCheck {
     pub dirty_paths: HashSet<String>,
 }
 
-/// Revalidate checkout identity and ownership before generation, apply, and commit:
-/// canonical root, pinned branch ref, expected HEAD, no Git operation, a clean index, every dirty
-/// path owned by the ledger (plus `ledger`'s exact content hashes on disk).
+fn path_covered_by_locks(path: &str, locks: &HashSet<String>) -> bool {
+    locks.iter().any(|lock| {
+        lock == "."
+            || lock == path
+            || path.starts_with(&(lock.trim_end_matches('/').to_string() + "/"))
+    })
+}
+
+/// Revalidate checkout identity and ownership before generation, collect, and commit.
+/// Dirty in-place mods must be on the ledger or covered by active board locks.
 pub fn check_workspace(
     repo_path: &str,
     walk: &WalkRow,
     ledger: &BTreeMap<String, String>,
+    locks: &HashSet<String>,
 ) -> AppResult<WorkspaceCheck> {
     let root = Path::new(repo_path);
     let toplevel = git::run_git_utf8(Some(root), &["rev-parse", "--show-toplevel"])
@@ -89,9 +102,8 @@ pub fn check_workspace(
     }
     let mut dirty_paths = HashSet::new();
     for entry in git::status_entries(root)? {
-        // Allow ledger-owned in-place edits even when the IDE staged them (`M ` / `MM`).
-        // Content must still match the ledger hash below.
-        if !entry.is_in_place_modification() || !ledger.contains_key(&entry.path) {
+        let owned = ledger.contains_key(&entry.path) || path_covered_by_locks(&entry.path, locks);
+        if !entry.is_in_place_modification() || !owned {
             return Err(AppError::UnsafeGitState(format!(
                 "unexpected change outside OnlyVibe: {} ({}{})",
                 entry.path, entry.x, entry.y
@@ -239,23 +251,7 @@ pub enum GenerationOutcome {
     Failed(String),
 }
 
-/// Choose the configured provider: fixture (env) or OpenAI with the secure key.
-fn select_provider(state: &AppState, walk_id: &str) -> Option<Box<dyn CodeProvider>> {
-    if provider::fixture_selected() {
-        return Some(Box::new(FixtureCodeProvider));
-    }
-    match state.get_openai_key() {
-        Some(key) => Some(Box::new(OpenAiCodeProvider::new(key))),
-        None => {
-            let db = state.db.lock();
-            let _ = db.set_generation_status(walk_id, Some("needs_openai_key"));
-            None
-        }
-    }
-}
-
-/// Generate proposals if the walk needs them. Safe to call often: it is gated by cheap checks,
-/// coalesced per walk, and never fabricates when the provider fails.
+/// Generate recommendations if the walk needs them.
 pub fn generate_if_needed(
     state: &AppState,
     walk_id: &str,
@@ -277,25 +273,25 @@ pub fn generate_if_needed(
         if db.ready_proposal_count(walk_id, walk.workspace_revision)? >= TARGET_READY_PROPOSALS {
             return Ok(GenerationOutcome::Skipped("enough ready"));
         }
+        if !llm::fixture_agents() && state.get_openai_key().is_none() {
+            let _ = db.set_generation_status(walk_id, Some("needs_openai_key"));
+            return Ok(GenerationOutcome::Skipped("needs key"));
+        }
     }
-    let Some(provider) = select_provider(state, walk_id) else {
-        return Ok(GenerationOutcome::Skipped("needs key"));
-    };
-    generate_with(state, walk_id, x, z, provider.as_ref())
+    generate_with(state, walk_id, x, z)
 }
 
-/// Core generation job with an injectable provider.
+/// Core recommender job.
 pub fn generate_with(
     state: &AppState,
     walk_id: &str,
     x: f64,
     z: f64,
-    provider: &dyn CodeProvider,
 ) -> AppResult<GenerationOutcome> {
     let Some(_slot) = state.try_begin_generation(walk_id) else {
         return Ok(GenerationOutcome::Skipped("busy"));
     };
-    let (walk, repo) = load_walk_and_repo(state, walk_id)?;
+    let (walk, _repo) = load_walk_and_repo(state, walk_id)?;
     if !walk.consent_upload || walk.coding_paused {
         return Ok(GenerationOutcome::Skipped("not eligible"));
     }
@@ -338,8 +334,13 @@ pub fn generate_with(
         return Ok(GenerationOutcome::Skipped("job not claimable"));
     };
 
-    let want = (TARGET_READY_PROPOSALS - ready).clamp(1, provider::MAX_PROPOSALS as i64) as usize;
-    let result = run_generation(state, &walk, &repo, x, z, want, provider);
+    let result = recommender::run(
+        state,
+        walk_id,
+        x,
+        z,
+        (TARGET_READY_PROPOSALS - ready).clamp(1, 3) as usize,
+    );
 
     let now = now_rfc3339();
     let db = state.db.lock();
@@ -361,114 +362,46 @@ pub fn generate_with(
     }
 }
 
-fn run_generation(
-    state: &AppState,
-    walk: &WalkRow,
-    repo: &RepositoryRow,
-    x: f64,
-    z: f64,
-    want: usize,
-    provider: &dyn CodeProvider,
-) -> AppResult<usize> {
-    // 1. Snapshot under the repo lock (Git/file IO); released before any network call.
-    let ctx = state.with_repo_lock(&repo.path, || {
-        let walk = sync_head_if_clean(state, walk)?;
-        let (ledger, recent, ideas) = {
-            let db = state.db.lock();
-            let ledger = db.applied_ledger(&walk.id)?;
-            let recent = db
-                .applied_uncommitted_applications(&walk.id)?
-                .into_iter()
-                .filter_map(|a| db.get_proposal(&a.proposal_id).ok().flatten())
-                .map(|p| p.title)
-                .collect::<Vec<_>>();
-            (ledger, recent, db.ready_proposal_titles(&walk.id)?)
+/// Startup / walk preflight for the OpenCode implementer CLI.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenCodePreflight {
+    /// When true, OpenCode is not required (`ONLYVIBE_CODE_PROVIDER=fixture`).
+    pub fixture_mode: bool,
+    pub available: bool,
+    /// Resolved binary when available (override or PATH).
+    pub path: Option<String>,
+}
+
+pub fn opencode_preflight() -> OpenCodePreflight {
+    if llm::fixture_agents() {
+        return OpenCodePreflight {
+            fixture_mode: true,
+            available: true,
+            path: None,
         };
-        let check = check_workspace(&repo.path, &walk, &ledger)?;
-        let ctx = context::build_context(
-            Path::new(&repo.path),
-            &walk.seed,
-            walk.workspace_revision,
-            &check.head,
-            &check.branch_ref,
-            recent,
-            ideas,
-        )?;
-        if ctx.files.is_empty() {
-            return Err(AppError::msg(
-                "no approved source files to propose edits for (need a tracked .txt/.md/source file)",
-            ));
-        }
-        Ok(ctx)
-    })?;
-
-    // 2. Provider call with no locks held.
-    let raws = provider.generate(&ctx, want)?;
-    let validated = provider::validate_candidates(&ctx, raws, want);
-    if validated.is_empty() {
-        return Err(AppError::msg("the provider returned no valid proposals"));
     }
+    match implement::which_opencode() {
+        Some(path) => OpenCodePreflight {
+            fixture_mode: false,
+            available: true,
+            path: Some(path.to_string_lossy().into_owned()),
+        },
+        None => OpenCodePreflight {
+            fixture_mode: false,
+            available: false,
+            path: None,
+        },
+    }
+}
 
-    // 3. Persist atomically; discard if the workspace moved on while we were waiting.
-    let model = provider.name();
-    let now = now_rfc3339();
+pub fn note_missing_opencode(state: &AppState, walk_id: &str) {
+    if llm::fixture_agents() {
+        return;
+    }
+    if implement::which_opencode().is_some() {
+        return;
+    }
     let db = state.db.lock();
-    let Some(fresh) = db.get_walk(&walk.id)? else {
-        return Ok(0);
-    };
-    if fresh.workspace_revision != ctx.revision
-        || fresh.coding_paused
-        || !fresh.consent_upload
-    {
-        return Ok(0);
-    }
-    let mut occupied: Vec<(f64, f64)> = db
-        .objects_near(&walk.id, x, z, world::GENERATION_RADIUS)?
-        .iter()
-        .filter(|o| o.object_type == "action" || !o.collected)
-        .map(|o| (o.position_x, o.position_z))
-        .collect();
-    let mut inserted = 0;
-    for v in validated {
-        let proposal_id = world::stable_id(
-            &walk.id,
-            &[
-                "proposal",
-                &ctx.revision.to_string(),
-                &v.path,
-                &v.after_hash,
-            ],
-        );
-        let Some(object) =
-            world::place_proposal_object(&db, &fresh, &proposal_id, &v.title, x, z, &occupied)?
-        else {
-            continue;
-        };
-        let row = CodeProposalRow {
-            id: proposal_id,
-            object_id: object.id.clone(),
-            walk_id: walk.id.clone(),
-            base_revision: ctx.revision,
-            base_head: ctx.head.clone(),
-            title: v.title,
-            summary: v.summary,
-            path: v.path,
-            before_hash: v.before_hash,
-            after_hash: v.after_hash,
-            before_bytes: v.before_bytes,
-            replacement_bytes: v.replacement_bytes,
-            added_lines: v.added_lines,
-            removed_lines: v.removed_lines,
-            model: model.clone(),
-            context_digest: ctx.digest.clone(),
-            status: "ready".into(),
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        };
-        if db.insert_ready_proposal(&row, &object)? {
-            occupied.push((object.position_x, object.position_z));
-            inserted += 1;
-        }
-    }
-    Ok(inserted)
+    let _ = db.set_generation_status(walk_id, Some("needs_opencode"));
 }

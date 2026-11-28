@@ -11,7 +11,7 @@ pub const INTERACTION_RADIUS: f64 = 1.2;
 /// Points for each verified applied proposal.
 pub const PROPOSAL_REWARD: i64 = 10;
 pub const COMMIT_REWARD: i64 = 100;
-pub const PLAYER_SPEED: f64 = 3.0;
+pub const PLAYER_SPEED: f64 = 5.5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +38,8 @@ pub struct WorldObjectDto {
     pub added_lines: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed_lines: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_reason: Option<String>,
 }
 
 impl WorldObjectDto {
@@ -47,6 +49,7 @@ impl WorldObjectDto {
         self.path = Some(meta.path.clone());
         self.added_lines = Some(meta.added_lines);
         self.removed_lines = Some(meta.removed_lines);
+        self.fail_reason = meta.fail_reason.clone();
         self
     }
 }
@@ -71,6 +74,7 @@ impl From<&ObjectRow> for WorldObjectDto {
             path: None,
             added_lines: None,
             removed_lines: None,
+            fail_reason: None,
         }
     }
 }

@@ -135,7 +135,7 @@ fn constants() -> GameConstants {
 /// Fixture generation is offline and fast so it runs inline; OpenAI runs on a blocking worker
 /// with no database lock held across the network call.
 fn kick_generation(app: &AppHandle, state: &AppState, walk: &WalkRow, x: f64, z: f64) {
-    if coding::provider::fixture_selected() {
+    if coding::llm::fixture_agents() {
         let _ = coding::generate_if_needed(state, &walk.id, x, z);
     } else {
         let handle = app.clone();
@@ -238,6 +238,8 @@ pub fn create_walk(
         }
         db.create_walk(&walk)?;
     }
+
+    coding::note_missing_opencode(&state, &walk.id);
 
     let walk_state = build_walk_state(&app, &state, &walk)?;
     {
@@ -453,6 +455,22 @@ pub fn apply_proposal(
     coding::apply::apply_proposal(&state, &args.session_id, &args.object_id)
 }
 
+#[tauri::command]
+pub fn retry_failed_proposal(
+    state: State<'_, AppState>,
+    args: ApplyProposalArgs,
+) -> Result<coding::recovery::RetryFailedResult, AppError> {
+    coding::recovery::retry_failed_proposal(&state, &args.session_id, &args.object_id)
+}
+
+#[tauri::command]
+pub fn discard_failed_edits(
+    state: State<'_, AppState>,
+    args: ApplyProposalArgs,
+) -> Result<coding::recovery::DiscardFailedResult, AppError> {
+    coding::recovery::discard_failed_edits(&state, &args.session_id, &args.object_id)
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProposalPreview {
@@ -469,28 +487,41 @@ pub struct ProposalPreview {
 
 const MAX_PREVIEW_DIFF_BYTES: usize = 32 * 1024;
 
-/// Read-only unified diff for a proposal; never writes anything.
+/// Read-only recommendation preview (summary + optional agreed plan); never writes.
 #[tauri::command]
 pub fn get_proposal_preview(
     state: State<'_, AppState>,
     session_id: String,
     object_id: String,
 ) -> Result<ProposalPreview, AppError> {
-    let proposal = {
+    let (proposal, plan) = {
         let db = state.db.lock();
-        db.get_proposal_by_object(&object_id)?
-            .ok_or_else(|| AppError::NotFound("proposal not found".into()))?
+        let proposal = db
+            .get_proposal_by_object(&object_id)?
+            .ok_or_else(|| AppError::NotFound("proposal not found".into()))?;
+        let plan = db.board_get_fact(&session_id, &format!("plan:{}", proposal.id))?;
+        (proposal, plan)
     };
     if proposal.walk_id != session_id {
         return Err(AppError::msg("proposal does not belong to this walk"));
     }
-    let before = String::from_utf8_lossy(&proposal.before_bytes).to_string();
-    let after = String::from_utf8_lossy(&proposal.replacement_bytes).to_string();
-    let mut diff = similar::TextDiff::from_lines(&before, &after)
-        .unified_diff()
-        .context_radius(3)
-        .header(&format!("a/{}", proposal.path), &format!("b/{}", proposal.path))
-        .to_string();
+    let path = {
+        let db = state.db.lock();
+        db.resolve_proposal_path(&session_id, &proposal.id)?
+    };
+    let (added_lines, removed_lines) = {
+        let db = state.db.lock();
+        db.proposal_line_delta(&proposal.id)?
+    };
+    let mut diff = format!("# {}\n\n{}\n", proposal.title, proposal.summary);
+    if !path.is_empty() {
+        diff.push_str(&format!("\n**Paths:** {path}\n"));
+    }
+    if let Some(p) = plan {
+        diff.push_str("\n## Agreed plan\n");
+        diff.push_str(&p);
+        diff.push('\n');
+    }
     if diff.len() > MAX_PREVIEW_DIFF_BYTES {
         let mut cut = MAX_PREVIEW_DIFF_BYTES;
         while !diff.is_char_boundary(cut) {
@@ -503,13 +534,32 @@ pub fn get_proposal_preview(
         proposal_id: proposal.id,
         object_id: proposal.object_id,
         title: proposal.title,
-        summary: proposal.summary,
-        path: proposal.path,
+        summary: proposal.summary.clone(),
+        path,
         status: proposal.status,
-        added_lines: proposal.added_lines,
-        removed_lines: proposal.removed_lines,
+        added_lines,
+        removed_lines,
         diff,
     })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardFeedArgs {
+    pub session_id: String,
+    pub limit: Option<i64>,
+}
+
+#[tauri::command]
+pub fn get_board_feed(
+    state: State<'_, AppState>,
+    args: BoardFeedArgs,
+) -> Result<Vec<crate::persistence::BoardMessage>, AppError> {
+    let db = state.db.lock();
+    let walk = db
+        .get_walk(&args.session_id)?
+        .ok_or_else(|| AppError::NotFound("walk not found".into()))?;
+    db.board_feed(&walk.id, args.limit.unwrap_or(50))
 }
 
 #[derive(Debug, Deserialize)]
@@ -573,6 +623,11 @@ pub fn repin_coding_head(
 #[tauri::command]
 pub fn check_git() -> Result<String, AppError> {
     git::check_git_available()
+}
+
+#[tauri::command]
+pub fn get_opencode_preflight() -> coding::OpenCodePreflight {
+    coding::opencode_preflight()
 }
 
 #[tauri::command]

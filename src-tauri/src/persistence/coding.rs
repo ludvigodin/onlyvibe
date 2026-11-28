@@ -4,10 +4,40 @@
 //! safe to repeat (idempotent) and awards points at most once.
 
 use super::*;
+use crate::coding::council::AgreedPlan;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const PROPOSAL_COLUMNS: &str = "id, object_id, walk_id, base_revision, base_head, title, summary, path, before_hash, after_hash, \
-     before_bytes, replacement_bytes, added_lines, removed_lines, model, context_digest, status, created_at, updated_at";
+fn format_proposal_path_label(paths: &[String]) -> String {
+    let paths: Vec<_> = paths
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_string())
+        .collect();
+    if paths.is_empty() {
+        return String::new();
+    }
+    if paths.len() == 1 {
+        return paths[0].clone();
+    }
+    if paths.len() <= 3 {
+        return paths.join(", ");
+    }
+    format!("{}, +{} more", paths[0], paths.len() - 1)
+}
+
+fn line_count_bytes(bytes: &[u8]) -> i64 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.lines().count() as i64,
+        Err(_) => bytes.iter().filter(|&&b| b == b'\n').count() as i64 + 1,
+    }
+}
+
+const PROPOSAL_COLUMNS: &str = "id, object_id, walk_id, base_revision, base_head, title, summary, \
+     model, context_digest, status, created_at, updated_at";
 
 fn proposal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeProposalRow> {
     Ok(CodeProposalRow {
@@ -18,18 +48,11 @@ fn proposal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeProposalRo
         base_head: row.get(4)?,
         title: row.get(5)?,
         summary: row.get(6)?,
-        path: row.get(7)?,
-        before_hash: row.get(8)?,
-        after_hash: row.get(9)?,
-        before_bytes: row.get(10)?,
-        replacement_bytes: row.get(11)?,
-        added_lines: row.get(12)?,
-        removed_lines: row.get(13)?,
-        model: row.get(14)?,
-        context_digest: row.get(15)?,
-        status: row.get(16)?,
-        created_at: row.get(17)?,
-        updated_at: row.get(18)?,
+        model: row.get(7)?,
+        context_digest: row.get(8)?,
+        status: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 
@@ -274,35 +297,110 @@ impl Database {
         Ok(out)
     }
 
-    /// Preview metadata for proposals still visible in the world (never exposes the payload).
-    pub fn proposal_meta_for_walk(&self, walk_id: &str) -> AppResult<HashMap<String, ProposalMeta>> {
+    /// Distinct target paths recorded for a proposal (application journal), oldest first.
+    pub fn proposal_application_paths(&self, proposal_id: &str) -> AppResult<Vec<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT object_id, id, summary, path, added_lines, removed_lines FROM code_proposals
-             WHERE walk_id=?1 AND status IN ('ready','applying','failed')",
+            "SELECT DISTINCT target_path FROM code_applications
+             WHERE proposal_id=?1 ORDER BY target_path ASC",
         )?;
-        let rows = stmt.query_map(params![walk_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                ProposalMeta {
-                    proposal_id: r.get(1)?,
-                    summary: r.get(2)?,
-                    path: r.get(3)?,
-                    added_lines: r.get(4)?,
-                    removed_lines: r.get(5)?,
-                },
-            ))
-        })?;
-        let mut out = HashMap::new();
+        let rows = stmt.query_map(params![proposal_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
         for r in rows {
-            let (k, v) = r?;
-            out.insert(k, v);
+            out.push(r?);
         }
         Ok(out)
     }
 
-    /// Insert a validated ready proposal and its world object in one transaction.
-    /// Returns `Ok(false)` (nothing written) when the revision moved on, the same edit is already
-    /// ready, or the position/text collides.
+    /// Paths from an agreed council plan fact, when present.
+    pub fn proposal_paths_from_plan(
+        &self,
+        walk_id: &str,
+        proposal_id: &str,
+    ) -> AppResult<Vec<String>> {
+        let key = format!("plan:{proposal_id}");
+        let Some(raw) = self.board_get_fact(walk_id, &key)? else {
+            return Ok(Vec::new());
+        };
+        let Ok(plan) = serde_json::from_str::<AgreedPlan>(&raw) else {
+            return Ok(Vec::new());
+        };
+        Ok(plan.paths)
+    }
+
+    /// Human-readable path label for previews and world metadata.
+    pub fn resolve_proposal_path(&self, walk_id: &str, proposal_id: &str) -> AppResult<String> {
+        let from_apps = self.proposal_application_paths(proposal_id)?;
+        let paths = if !from_apps.is_empty() {
+            from_apps
+        } else {
+            self.proposal_paths_from_plan(walk_id, proposal_id)?
+        };
+        Ok(format_proposal_path_label(&paths))
+    }
+
+    /// Aggregate line delta from application journal rows (when bytes are stored).
+    pub fn proposal_line_delta(&self, proposal_id: &str) -> AppResult<(i64, i64)> {
+        let sql =
+            "SELECT before_bytes, after_bytes FROM code_applications WHERE proposal_id=?1";
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![proposal_id], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut added = 0i64;
+        let mut removed = 0i64;
+        for r in rows {
+            let (before, after) = r?;
+            let before_lines = line_count_bytes(&before);
+            let after_lines = line_count_bytes(&after);
+            if after_lines >= before_lines {
+                added += after_lines - before_lines;
+            } else {
+                removed += before_lines - after_lines;
+            }
+        }
+        Ok((added, removed))
+    }
+
+    /// Preview metadata for recommendations still visible in the world.
+    pub fn proposal_meta_for_walk(&self, walk_id: &str) -> AppResult<HashMap<String, ProposalMeta>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT object_id, id, summary, status FROM code_proposals
+             WHERE walk_id=?1 AND status IN ('ready','discussing','implementing','failed')",
+        )?;
+        let rows = stmt.query_map(params![walk_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (object_id, proposal_id, summary, status) = r?;
+            let fail_reason = if status == "failed" {
+                self.board_get_fact(walk_id, &format!("fail:{proposal_id}"))?
+            } else {
+                None
+            };
+            let path = self.resolve_proposal_path(walk_id, &proposal_id)?;
+            let (added_lines, removed_lines) = self.proposal_line_delta(&proposal_id)?;
+            out.insert(
+                object_id,
+                ProposalMeta {
+                    proposal_id,
+                    summary,
+                    path,
+                    added_lines,
+                    removed_lines,
+                    fail_reason,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Insert a ready recommendation + world object + board task. Returns false on revision drift / collide.
     pub fn insert_ready_proposal(
         &self,
         proposal: &CodeProposalRow,
@@ -322,8 +420,8 @@ impl Database {
         }
         let duplicate: i64 = tx.query_row(
             "SELECT COUNT(*) FROM code_proposals
-             WHERE walk_id=?1 AND path=?2 AND after_hash=?3 AND status IN ('ready','applying')",
-            params![proposal.walk_id, proposal.path, proposal.after_hash],
+             WHERE walk_id=?1 AND title=?2 AND status IN ('ready','discussing','implementing')",
+            params![proposal.walk_id, proposal.title],
             |r| r.get(0),
         )?;
         if duplicate > 0 {
@@ -354,9 +452,9 @@ impl Database {
         }
         tx.execute(
             "INSERT INTO code_proposals
-             (id, object_id, walk_id, base_revision, base_head, title, summary, path, before_hash, after_hash,
-              before_bytes, replacement_bytes, added_lines, removed_lines, model, context_digest, status, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+             (id, object_id, walk_id, base_revision, base_head, title, summary,
+              model, context_digest, status, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![
                 proposal.id,
                 proposal.object_id,
@@ -365,13 +463,6 @@ impl Database {
                 proposal.base_head,
                 proposal.title,
                 proposal.summary,
-                proposal.path,
-                proposal.before_hash,
-                proposal.after_hash,
-                proposal.before_bytes,
-                proposal.replacement_bytes,
-                proposal.added_lines,
-                proposal.removed_lines,
                 proposal.model,
                 proposal.context_digest,
                 proposal.status,
@@ -379,21 +470,126 @@ impl Database {
                 proposal.updated_at,
             ],
         )?;
+        tx.execute(
+            "INSERT INTO board_tasks(walk_id, proposal_id, title, status, ts) VALUES(?1,?2,?3,'open',?4)",
+            params![
+                proposal.walk_id,
+                proposal.id,
+                proposal.title,
+                chrono::Utc::now().timestamp_millis()
+            ],
+        )?;
         tx.commit()?;
         Ok(true)
     }
 
-    /// Mark one proposal (and its object) stale or failed. Only non-terminal proposals change.
+    /// Mark one proposal (and its object) stale or failed.
     pub fn mark_proposal(&self, proposal_id: &str, status: &str, now: &str) -> AppResult<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE world_objects SET status=?1
-             WHERE id=(SELECT object_id FROM code_proposals WHERE id=?2 AND status IN ('ready','applying'))",
+             WHERE id=(SELECT object_id FROM code_proposals WHERE id=?2
+               AND status IN ('ready','discussing','implementing','applying'))",
             params![status, proposal_id],
         )?;
         tx.execute(
-            "UPDATE code_proposals SET status=?1, updated_at=?2 WHERE id=?3 AND status IN ('ready','applying')",
+            "UPDATE code_proposals SET status=?1, updated_at=?2 WHERE id=?3
+             AND status IN ('ready','discussing','implementing','applying')",
             params![status, now, proposal_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// After implement: insert applied ledger rows for each path and award points once.
+    pub fn finalize_implement(
+        &self,
+        walk_id: &str,
+        proposal_id: &str,
+        object_id: &str,
+        path_hashes: &BTreeMap<String, String>,
+        base_revision: i64,
+        points: i64,
+        now: &str,
+    ) -> AppResult<ApplyFinalized> {
+        let tx = self.conn.unchecked_transaction()?;
+        let status: String = tx
+            .query_row(
+                "SELECT status FROM code_proposals WHERE id=?1",
+                params![proposal_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| AppError::NotFound("proposal not found".into()))?;
+        if matches!(status.as_str(), "done" | "applied") {
+            let (score, pending, revision) = tx_score_and_pending(&tx, walk_id)?;
+            return Ok(ApplyFinalized {
+                points_awarded: 0,
+                score,
+                pending_count: pending,
+                workspace_revision: revision,
+                already_applied: true,
+            });
+        }
+        for (path, hash) in path_hashes {
+            let id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO code_applications
+                 (id, proposal_id, walk_id, object_id, target_path, before_bytes, after_bytes, before_hash, after_hash,
+                  base_revision, state, points, batch_id, created_at, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,X'',X'',?6,?7,?8,'applied',0,NULL,?9,?9)",
+                params![
+                    id,
+                    proposal_id,
+                    walk_id,
+                    object_id,
+                    path,
+                    hash,
+                    hash,
+                    base_revision,
+                    now
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE walks SET score = score + ?1, workspace_revision = COALESCE(workspace_revision, 0) + 1,
+                    recovery_status = NULL, updated_at=?2 WHERE id=?3",
+            params![points, now, walk_id],
+        )?;
+        tx.execute(
+            "UPDATE world_objects SET collected=1, status='done' WHERE id=?1",
+            params![object_id],
+        )?;
+        tx.execute(
+            "UPDATE code_proposals SET status='done', updated_at=?2 WHERE id=?1",
+            params![proposal_id, now],
+        )?;
+        tx.execute(
+            "UPDATE board_tasks SET status='done', owner=NULL, lease=NULL WHERE proposal_id=?1",
+            params![proposal_id],
+        )?;
+        stale_ready_proposals(&tx, walk_id, now)?;
+        let (score, pending, revision) = tx_score_and_pending(&tx, walk_id)?;
+        tx.commit()?;
+        Ok(ApplyFinalized {
+            points_awarded: points,
+            score,
+            pending_count: pending,
+            workspace_revision: revision,
+            already_applied: false,
+        })
+    }
+
+    pub fn set_proposal_status(&self, proposal_id: &str, status: &str, now: &str) -> AppResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE code_proposals SET status=?1, updated_at=?2 WHERE id=?3",
+            params![status, now, proposal_id],
+        )?;
+        tx.execute(
+            "UPDATE world_objects SET status=?1
+             WHERE id=(SELECT object_id FROM code_proposals WHERE id=?2)",
+            params![status, proposal_id],
         )?;
         tx.commit()?;
         Ok(())
@@ -452,97 +648,6 @@ impl Database {
             )
             .optional()
             .map_err(AppError::from)
-    }
-
-    /// Journal a `prepared` application and mark proposal/object `applying` in one transaction.
-    /// Must be committed BEFORE any file IO.
-    pub fn prepare_application(
-        &self,
-        walk_id: &str,
-        proposal_id: &str,
-        now: &str,
-    ) -> AppResult<CodeApplicationRow> {
-        let tx = self.conn.unchecked_transaction()?;
-        let sql = format!("SELECT {PROPOSAL_COLUMNS} FROM code_proposals WHERE id=?1");
-        let proposal = tx
-            .query_row(&sql, params![proposal_id], proposal_from_row)
-            .optional()?
-            .ok_or_else(|| AppError::NotFound("proposal not found".into()))?;
-        if proposal.walk_id != walk_id {
-            return Err(AppError::msg("proposal does not belong to this walk"));
-        }
-        if proposal.status != "ready" {
-            return Err(AppError::msg(format!(
-                "proposal is {} and cannot be applied",
-                proposal.status
-            )));
-        }
-        let revision: i64 = tx.query_row(
-            "SELECT COALESCE(workspace_revision, 0) FROM walks WHERE id=?1",
-            params![walk_id],
-            |r| r.get(0),
-        )?;
-        if proposal.base_revision != revision {
-            return Err(AppError::msg("proposal is stale for the current workspace revision"));
-        }
-        let open: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM code_applications WHERE walk_id=?1 AND state IN ('prepared','blocked')",
-            params![walk_id],
-            |r| r.get(0),
-        )?;
-        if open > 0 {
-            return Err(AppError::msg("another application needs recovery first"));
-        }
-        let app = CodeApplicationRow {
-            id: uuid::Uuid::new_v4().to_string(),
-            proposal_id: proposal.id.clone(),
-            walk_id: walk_id.to_string(),
-            object_id: proposal.object_id.clone(),
-            target_path: proposal.path.clone(),
-            before_bytes: proposal.before_bytes.clone(),
-            after_bytes: proposal.replacement_bytes.clone(),
-            before_hash: proposal.before_hash.clone(),
-            after_hash: proposal.after_hash.clone(),
-            base_revision: proposal.base_revision,
-            state: "prepared".into(),
-            points: 0,
-            batch_id: None,
-            created_at: now.to_string(),
-            updated_at: now.to_string(),
-        };
-        tx.execute(
-            "INSERT INTO code_applications
-             (id, proposal_id, walk_id, object_id, target_path, before_bytes, after_bytes, before_hash, after_hash,
-              base_revision, state, points, batch_id, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
-            params![
-                app.id,
-                app.proposal_id,
-                app.walk_id,
-                app.object_id,
-                app.target_path,
-                app.before_bytes,
-                app.after_bytes,
-                app.before_hash,
-                app.after_hash,
-                app.base_revision,
-                app.state,
-                app.points,
-                app.batch_id,
-                app.created_at,
-                app.updated_at,
-            ],
-        )?;
-        tx.execute(
-            "UPDATE code_proposals SET status='applying', updated_at=?2 WHERE id=?1",
-            params![proposal.id, now],
-        )?;
-        tx.execute(
-            "UPDATE world_objects SET status='applying' WHERE id=?1",
-            params![proposal.object_id],
-        )?;
-        tx.commit()?;
-        Ok(app)
     }
 
     /// The write provably did not happen: drop the journal and make the proposal ready again.
@@ -1002,5 +1107,66 @@ impl Database {
             params![walk_id, revision],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod proposal_preview_path_tests {
+    use super::*;
+    use crate::persistence::{Database, RepositoryRow, WalkRow};
+    use tempfile::tempdir;
+
+    fn test_db() -> (tempfile::TempDir, Database) {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).unwrap();
+        let now = "2026-01-01T00:00:00Z".to_string();
+        db.upsert_repository(&RepositoryRow {
+            id: "repo1".into(),
+            path: "/tmp/repo".into(),
+            branch: "main".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+        db.create_walk(&WalkRow::new_coding(
+            "walk1".into(),
+            "repo1".into(),
+            "tree".into(),
+            "refs/heads/main".into(),
+            "0".repeat(40),
+            &now,
+        ))
+        .unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn format_path_labels() {
+        assert_eq!(format_proposal_path_label(&[]), "");
+        assert_eq!(format_proposal_path_label(&["src/main.rs".into()]), "src/main.rs");
+        assert_eq!(
+            format_proposal_path_label(&["a.rs".into(), "b.rs".into()]),
+            "a.rs, b.rs"
+        );
+        assert_eq!(
+            format_proposal_path_label(&["a".into(), "b".into(), "c".into(), "d".into()]),
+            "a, +3 more"
+        );
+    }
+
+    #[test]
+    fn resolve_path_from_agreed_plan_fact() {
+        let (_dir, db) = test_db();
+        let proposal_id = "prop1";
+        let plan = serde_json::json!({
+            "goal": "add handler",
+            "steps": ["wire route"],
+            "paths": ["src/api.rs", "src/main.rs"],
+            "verify": [],
+        });
+        db.board_set_fact("walk1", &format!("plan:{proposal_id}"), &plan.to_string(), "test")
+            .unwrap();
+        let label = db.resolve_proposal_path("walk1", proposal_id).unwrap();
+        assert_eq!(label, "src/api.rs, src/main.rs");
     }
 }

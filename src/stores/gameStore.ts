@@ -1,14 +1,18 @@
 import { create } from "zustand";
 import {
   applyProposal as applyProposalApi,
+  discardFailedEdits as discardFailedEditsApi,
+  retryFailedProposal as retryFailedProposalApi,
   bootstrapCodingRepository,
   createWalk,
   executeAction as executeActionApi,
   generateChunk,
   loadWalk,
   openCodingRepository,
+  getOpenCodePreflight,
   probeCodingPath,
   resumeLastSession,
+  type OpenCodePreflight,
   repinCodingHead as repinCodingHeadApi,
   retryGeneration as retryGenerationApi,
   saveWalk,
@@ -25,6 +29,7 @@ import {
   type WorldObject,
   type WorldObjectDto,
 } from "../types/game";
+import { mergeWorldObjects } from "./worldObjectMerge";
 
 type Screen = "loading" | "start" | "playing";
 
@@ -40,6 +45,7 @@ type GameStore = {
   distance: number;
   pendingCount: number;
   position: Position;
+  walkSpeed: number;
   branch: string;
   repoPath: string;
   objects: WorldObject[];
@@ -53,9 +59,12 @@ type GameStore = {
   codingPaused: boolean;
   tombstones: Set<string>;
   refreshEpoch: number;
+  feedPollEpoch: number;
+  opencodePreflight: OpenCodePreflight | null;
   setError: (error: string | null) => void;
   clearError: () => void;
   clearLastCommit: () => void;
+  setWalkSpeed: (speed: number) => void;
   bootstrap: () => Promise<void>;
   registerRepository: (path: string) => Promise<OpenRepositoryResult>;
   probePath: (path: string) => Promise<CodingPathProbe>;
@@ -68,37 +77,18 @@ type GameStore = {
   applyWalkState: (state: Awaited<ReturnType<typeof createWalk>>) => void;
   setPosition: (position: Position, distanceDelta: number) => void;
   syncObjects: (dtos: WorldObjectDto[], revision?: number) => void;
-  refreshChunks: () => Promise<void>;
+  refreshChunks: (options?: { quiet?: boolean }) => Promise<void>;
   tryApplyProposal: (objectId: string) => Promise<void>;
+  retryFailedProposal: (objectId: string) => Promise<void>;
+  discardFailedEdits: (objectId: string) => Promise<void>;
   tryExecuteAction: (actionId: string) => Promise<void>;
   setPaused: (paused: boolean) => Promise<void>;
   retryGeneration: () => Promise<void>;
   continueOnCurrentHead: () => Promise<void>;
   persistProgress: () => Promise<void>;
   returnToStart: () => void;
+  bumpFeedPoll: () => void;
 };
-
-function mergeObjects(
-  existing: WorldObject[],
-  incoming: WorldObject[],
-  tombstones: Set<string>,
-): WorldObject[] {
-  const map = new Map<string, WorldObject>();
-  for (const obj of existing) {
-    if (tombstones.has(obj.id)) continue;
-    if (obj.type === "proposal" && (obj.collected || obj.status === "stale")) continue;
-    map.set(obj.id, obj);
-  }
-  for (const obj of incoming) {
-    if (tombstones.has(obj.id)) continue;
-    if (obj.type === "proposal" && (obj.collected || obj.status === "stale")) {
-      map.delete(obj.id);
-      continue;
-    }
-    map.set(obj.id, obj);
-  }
-  return Array.from(map.values());
-}
 
 export const useGameStore = create<GameStore>((set, get) => ({
   screen: "loading",
@@ -112,6 +102,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   distance: 0,
   pendingCount: 0,
   position: [0, 0, 0],
+  walkSpeed: 0,
   branch: "",
   repoPath: "",
   objects: [],
@@ -125,15 +116,27 @@ export const useGameStore = create<GameStore>((set, get) => ({
   codingPaused: false,
   tombstones: new Set(),
   refreshEpoch: 0,
+  feedPollEpoch: 0,
+  opencodePreflight: null,
+
+  bumpFeedPoll: () => set((s) => ({ feedPollEpoch: s.feedPollEpoch + 1 })),
 
   setError: (error) => set({ error }),
   clearError: () => set({ error: null }),
   clearLastCommit: () => set({ lastCommitHash: null }),
+  setWalkSpeed: (speed) => set({ walkSpeed: speed }),
 
   bootstrap: async () => {
     if (get().booted) return;
     set({ busy: true, screen: "loading", error: null });
     try {
+      void getOpenCodePreflight()
+        .then((opencodePreflight) => set({ opencodePreflight }))
+        .catch(() =>
+          set({
+            opencodePreflight: { fixtureMode: false, available: false },
+          }),
+        );
       const startup = await resumeLastSession();
       if (startup.walk) {
         if (startup.repository) {
@@ -249,6 +252,13 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }
     set({ busy: true, error: null });
     try {
+      void getOpenCodePreflight()
+        .then((opencodePreflight) => set({ opencodePreflight }))
+        .catch(() =>
+          set({
+            opencodePreflight: { fixtureMode: false, available: false },
+          }),
+        );
       const state = await createWalk(repo.repositoryId, seed, options);
       get().applyWalkState(state);
     } catch (e) {
@@ -284,13 +294,14 @@ export const useGameStore = create<GameStore>((set, get) => ({
         return s;
       }
       return {
-        objects: mergeObjects(s.objects, incoming, s.tombstones),
+        objects: mergeWorldObjects(s.objects, incoming, s.tombstones),
         workspaceRevision: revision ?? s.workspaceRevision,
       };
     });
   },
 
-  refreshChunks: async () => {
+  refreshChunks: async (options) => {
+    const quiet = options?.quiet ?? false;
     const { sessionId, position, refreshEpoch } = get();
     if (!sessionId) return;
     const epoch = refreshEpoch + 1;
@@ -309,6 +320,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
       });
     } catch (e) {
       if (get().refreshEpoch !== epoch || get().sessionId !== sessionId) return;
+      if (quiet) return;
       const message = e instanceof Error ? e.message : String(e);
       set({ error: message });
     }
@@ -344,27 +356,56 @@ export const useGameStore = create<GameStore>((set, get) => ({
         }));
         await get().refreshChunks();
       } else {
+        const needsOpenCode = result.message === "needs_opencode";
         set((s) => ({
           mutating: false,
-          error: result.message,
-          objects: s.objects.map((o) =>
-            o.id === objectId && o.type === "proposal"
-              ? { ...o, status: "ready" as const }
-              : o,
-          ),
+          error: needsOpenCode ? null : result.message,
+          generationStatus: needsOpenCode
+            ? "needs_opencode"
+            : s.generationStatus,
         }));
+        await get().refreshChunks({ quiet: true });
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      set((s) => ({
-        mutating: false,
-        error: message,
-        objects: s.objects.map((o) =>
-          o.id === objectId && o.type === "proposal"
-            ? { ...o, status: "ready" as const }
-            : o,
-        ),
-      }));
+      set({ mutating: false, error: message });
+      await get().refreshChunks({ quiet: true });
+    }
+  },
+
+  retryFailedProposal: async (objectId) => {
+    const { sessionId, mutating } = get();
+    if (!sessionId || mutating) return;
+    set({ mutating: true, error: null });
+    try {
+      const result = await retryFailedProposalApi(sessionId, objectId);
+      if (!result.success) {
+        set({ mutating: false, error: result.message });
+        return;
+      }
+      set({ mutating: false, error: null });
+      await get().refreshChunks({ quiet: true });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      set({ mutating: false, error: message });
+    }
+  },
+
+  discardFailedEdits: async (objectId) => {
+    const { sessionId, mutating } = get();
+    if (!sessionId || mutating) return;
+    set({ mutating: true, error: null });
+    try {
+      const result = await discardFailedEditsApi(sessionId, objectId);
+      if (!result.success) {
+        set({ mutating: false, error: result.message });
+        return;
+      }
+      set({ mutating: false, error: null });
+      await get().refreshChunks({ quiet: true });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      set({ mutating: false, error: message });
     }
   },
 
@@ -485,10 +526,18 @@ export const useGameStore = create<GameStore>((set, get) => ({
       return;
     }
     void get().persistProgress();
+    void getOpenCodePreflight()
+      .then((opencodePreflight) => set({ opencodePreflight }))
+      .catch(() =>
+        set({
+          opencodePreflight: { fixtureMode: false, available: false },
+        }),
+      );
     set({
       screen: "start",
       sessionId: null,
       objects: [],
+      walkSpeed: 0,
       lastCommitHash: null,
       lastAppliedTitle: null,
       recoveryStatus: null,

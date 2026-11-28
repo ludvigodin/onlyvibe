@@ -128,7 +128,7 @@ fn commit_locked(
     if let Err(e) = super::sync_head_if_clean(state, &walk) {
         return reply(false, None, e.to_string());
     }
-    let (walk, ledger, open) = {
+    let (walk, ledger, locks, open) = {
         let db = state.db.lock();
         let walk = db
             .get_walk(session_id)?
@@ -136,6 +136,7 @@ fn commit_locked(
         (
             walk,
             db.applied_ledger(session_id)?,
+            db.board_active_lock_paths(session_id)?,
             db.open_commit_batches(session_id)?,
         )
     };
@@ -144,7 +145,7 @@ fn commit_locked(
     }
 
     // 2. Revalidate checkout, index, ownership, and final content hashes.
-    let check = match check_workspace(repo_path, &walk, &ledger) {
+    let check = match check_workspace(repo_path, &walk, &ledger, &locks) {
         Ok(c) => c,
         Err(e) => return reply(false, None, e.to_string()),
     };

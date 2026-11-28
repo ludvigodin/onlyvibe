@@ -1,12 +1,12 @@
-import { OrthographicCamera } from "@react-three/drei";
 import { Canvas } from "@react-three/fiber";
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { useGameStore } from "../../stores/gameStore";
 import { ActionObjectView } from "./ActionObject";
+import { ChaseCamera } from "./ChaseCamera";
 import { CodeProposalObjectView } from "./CodeProposalObject";
-import { FollowCamera } from "./FollowCamera";
 import { Player } from "./Player";
+import { ProjectBillboard } from "./ProjectBillboard";
 
 function Ground() {
   return (
@@ -21,7 +21,7 @@ function SoftSky() {
   return (
     <>
       <color attach="background" args={["#b9cfc0"]} />
-      <fog attach="fog" args={["#b9cfc0", 22, 52]} />
+      <fog attach="fog" args={["#b9cfc0", 30, 80]} />
       <hemisphereLight args={["#e8f0e4", "#6f8a68", 0.55]} />
       <ambientLight intensity={0.35} />
       <directionalLight
@@ -74,6 +74,7 @@ function Scene() {
       if (
         status === "generating" ||
         status === "needs_openai_key" ||
+        status === "needs_opencode" ||
         (status != null && status.startsWith("error:"))
       ) {
         void refreshChunks();
@@ -139,10 +140,10 @@ function Scene() {
   return (
     <>
       <SoftSky />
-      <OrthographicCamera makeDefault zoom={56} near={0.1} far={200} position={[12, 16, 12]} />
-      <FollowCamera target={position} />
+      <ChaseCamera target={position} />
       <Ground />
       <Player onMoved={onMoved} />
+      <ProjectBillboard />
       {objects.map((obj) => {
         if (obj.type === "action") {
           return (
@@ -175,7 +176,11 @@ function Scene() {
 export function World() {
   return (
     <div className="world-root">
-      <Canvas shadows gl={{ antialias: true, toneMapping: THREE.ACESFilmicToneMapping }}>
+      <Canvas
+        shadows
+        camera={{ fov: 55, near: 0.1, far: 200, position: [0, 4, 8] }}
+        gl={{ antialias: true, toneMapping: THREE.ACESFilmicToneMapping }}
+      >
         <Scene />
       </Canvas>
     </div>

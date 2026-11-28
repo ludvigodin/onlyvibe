@@ -101,7 +101,7 @@ pub struct ObjectRow {
     pub collected: bool,
 }
 
-/// Immutable generated proposal payload (stored outside the repository).
+/// Recommendation task spawned by the recommender agent (no file payload).
 #[derive(Debug, Clone)]
 pub struct CodeProposalRow {
     pub id: String,
@@ -111,16 +111,9 @@ pub struct CodeProposalRow {
     pub base_head: String,
     pub title: String,
     pub summary: String,
-    pub path: String,
-    pub before_hash: String,
-    pub after_hash: String,
-    pub before_bytes: Vec<u8>,
-    pub replacement_bytes: Vec<u8>,
-    pub added_lines: i64,
-    pub removed_lines: i64,
     pub model: String,
     pub context_digest: String,
-    /// ready | applying | applied | stale | failed
+    /// ready | discussing | implementing | done | applied | stale | failed
     pub status: String,
     pub created_at: String,
     pub updated_at: String,
@@ -134,6 +127,30 @@ pub struct ProposalMeta {
     pub path: String,
     pub added_lines: i64,
     pub removed_lines: i64,
+    pub fail_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardMessage {
+    pub id: i64,
+    pub walk_id: String,
+    pub ts: i64,
+    pub agent: String,
+    pub channel: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoardTask {
+    pub id: i64,
+    pub walk_id: String,
+    pub proposal_id: String,
+    pub title: String,
+    pub status: String,
+    pub owner: Option<String>,
+    pub lease: Option<i64>,
+    pub ts: i64,
 }
 
 /// Journal of one proposal applied to the working tree.

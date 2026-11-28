@@ -2,6 +2,8 @@ import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   ApplyProposalResult,
+  DiscardFailedResult,
+  RetryFailedResult,
   CreateWalkOptions,
   ExecuteActionResult,
   GitStatus,
@@ -68,6 +70,16 @@ export type OpenAiKeyStatus = {
   hint?: string | null;
   storage?: string | null;
 };
+
+export type OpenCodePreflight = {
+  fixtureMode: boolean;
+  available: boolean;
+  path?: string | null;
+};
+
+export async function getOpenCodePreflight(): Promise<OpenCodePreflight> {
+  return invoke<OpenCodePreflight>("get_opencode_preflight");
+}
 
 export async function getOpenAiKeyStatus(): Promise<OpenAiKeyStatus> {
   return invoke<OpenAiKeyStatus>("get_openai_key_status");
@@ -166,6 +178,24 @@ export async function applyProposal(
   });
 }
 
+export async function retryFailedProposal(
+  sessionId: string,
+  objectId: string,
+): Promise<RetryFailedResult> {
+  return invoke<RetryFailedResult>("retry_failed_proposal", {
+    args: { sessionId, objectId },
+  });
+}
+
+export async function discardFailedEdits(
+  sessionId: string,
+  objectId: string,
+): Promise<DiscardFailedResult> {
+  return invoke<DiscardFailedResult>("discard_failed_edits", {
+    args: { sessionId, objectId },
+  });
+}
+
 export async function getProposalPreview(
   sessionId: string,
   objectId: string,
@@ -173,6 +203,24 @@ export async function getProposalPreview(
   return invoke<ProposalPreview>("get_proposal_preview", {
     sessionId,
     objectId,
+  });
+}
+
+export type BoardMessage = {
+  id: number;
+  walkId: string;
+  ts: number;
+  agent: string;
+  channel: string;
+  text: string;
+};
+
+export async function getBoardFeed(
+  sessionId: string,
+  limit = 50,
+): Promise<BoardMessage[]> {
+  return invoke<BoardMessage[]>("get_board_feed", {
+    args: { sessionId, limit },
   });
 }
 

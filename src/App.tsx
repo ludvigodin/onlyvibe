@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { HUD } from "./components/game/HUD";
+import { MutatingProgressPoller } from "./components/game/MutatingProgressPoller";
 import { World } from "./components/game/World";
 import { StartScreen } from "./screens/StartScreen";
 import { runningInTauri } from "./services/tauri";
@@ -54,6 +55,7 @@ function App() {
 
   return (
     <div className="game-shell">
+      <MutatingProgressPoller />
       <World />
       <HUD />
     </div>
