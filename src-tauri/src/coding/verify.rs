@@ -256,6 +256,7 @@ mod tests {
             steps: vec![],
             paths: vec![],
             verify: vec![],
+            commit: true,
         };
         let cmds = commands_for(dir.path().to_str().unwrap(), &plan);
         assert_eq!(cmds[0][0], "cargo");
@@ -265,6 +266,7 @@ mod tests {
             steps: vec![],
             paths: vec![],
             verify: vec![vec!["true".to_string()]],
+            commit: true,
         };
         assert_eq!(
             commands_for(dir.path().to_str().unwrap(), &plan2),

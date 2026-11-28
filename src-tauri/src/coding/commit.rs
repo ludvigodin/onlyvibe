@@ -1,5 +1,6 @@
 //! Ledger-based source commit: freeze applied changes into a stable batch, path-limited Git
-//! commit, strict verification, then finalize (+100 once) and reset the reusable Commit portal.
+//! commit, strict verification, then finalize (+100 once). Triggered by the council plan
+//! (`commit: true`) after a successful verify — there is no world Commit portal.
 
 use super::{check_workspace, load_walk_and_repo, reconcile_walk};
 use crate::error::{AppError, AppResult};
@@ -36,14 +37,6 @@ pub fn trailer_for(batch_id: &str) -> String {
     format!("OnlyVibe-Batch: {batch_id}")
 }
 
-pub fn execute_coding_commit(
-    state: &AppState,
-    session_id: &str,
-    action_id: &str,
-) -> AppResult<ExecuteActionResult> {
-    execute_coding_commit_with(state, session_id, action_id, None)
-}
-
 fn result(
     success: bool,
     hash: Option<String>,
@@ -60,38 +53,6 @@ fn result(
     }
 }
 
-pub(crate) fn execute_coding_commit_with(
-    state: &AppState,
-    session_id: &str,
-    action_id: &str,
-    fault: Option<CommitFault>,
-) -> AppResult<ExecuteActionResult> {
-    let (walk, repo) = load_walk_and_repo(state, session_id)?;
-    let action = {
-        let db = state.db.lock();
-        db.get_object(action_id)?
-            .ok_or_else(|| AppError::NotFound("action not found".into()))?
-    };
-    if action.walk_id != session_id {
-        return Err(AppError::msg("action does not belong to this walk"));
-    }
-    if action.object_type != "action" || action.command.as_deref() != Some("commit") {
-        return Err(AppError::msg("unsupported action"));
-    }
-    if !walk.consent_commit {
-        return Ok(result(
-            false,
-            None,
-            "This walk is not authorized to commit",
-            Some(walk.score),
-            None,
-        ));
-    }
-    state.with_repo_lock(&repo.path, || {
-        commit_locked(state, session_id, action_id, &repo.path, &repo.id, fault)
-    })
-}
-
 fn current_counts(state: &AppState, walk_id: &str) -> AppResult<(i64, i64)> {
     let db = state.db.lock();
     let walk = db
@@ -100,10 +61,19 @@ fn current_counts(state: &AppState, walk_id: &str) -> AppResult<(i64, i64)> {
     Ok((walk.score, db.pending_coding_applications(walk_id)?))
 }
 
+/// Commit the applied ledger. Caller must already hold the repo lock (e.g. from apply).
+pub fn commit_pending_under_lock(
+    state: &AppState,
+    session_id: &str,
+    repo_path: &str,
+    repo_id: &str,
+) -> AppResult<ExecuteActionResult> {
+    commit_locked(state, session_id, repo_path, repo_id, None)
+}
+
 fn commit_locked(
     state: &AppState,
     session_id: &str,
-    action_id: &str,
     repo_path: &str,
     repo_id: &str,
     fault: Option<CommitFault>,
@@ -125,6 +95,13 @@ fn commit_locked(
         db.get_walk(session_id)?
             .ok_or_else(|| AppError::NotFound("walk not found".into()))?
     };
+    if !walk.consent_commit {
+        return reply(
+            false,
+            None,
+            "This walk is not authorized to commit".into(),
+        );
+    }
     if let Err(e) = super::sync_head_if_clean(state, &walk) {
         return reply(false, None, e.to_string());
     }
@@ -183,7 +160,7 @@ fn commit_locked(
             repo_id,
             &check.head,
             &check.branch_ref,
-            action_id,
+            None,
             &check.dirty_paths,
             &now_rfc3339(),
         )?
@@ -193,7 +170,6 @@ fn commit_locked(
     {
         let db = state.db.lock();
         db.set_commit_batch_state(&batch.id, "committing", None, &now_rfc3339())?;
-        db.update_object_status(action_id, "running")?;
     }
     if fault == Some(CommitFault::BeforeGit) {
         return Err(AppError::msg("injected fault before git"));
@@ -225,7 +201,6 @@ fn commit_locked(
                             Some(&e.to_string()),
                             &now_rfc3339(),
                         )?;
-                        db.reset_action_available(action_id)?;
                     }
                     return reply(false, None, format!("Git commit failed: {e}"));
                 }
@@ -261,7 +236,7 @@ fn block_batch(state: &AppState, batch: &CodeCommitBatchRow, message: &str) -> A
     db.set_commit_batch_state(&batch.id, "blocked", Some(message), &now_rfc3339())?;
     db.set_recovery_status(&batch.walk_id, Some(message))?;
     if let Some(action) = &batch.action_id {
-        db.reset_action_available(action)?;
+        let _ = db.reset_action_available(action);
     }
     Ok(())
 }
@@ -337,7 +312,7 @@ pub fn reconcile_batches(state: &AppState, walk_id: &str) -> AppResult<Option<St
                 db.set_commit_batch_state(&batch.id, "frozen", None, &now_rfc3339())?;
             }
             if let Some(action) = &batch.action_id {
-                db.reset_action_available(action)?;
+                let _ = db.reset_action_available(action);
             }
             continue;
         }

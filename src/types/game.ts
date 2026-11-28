@@ -26,6 +26,7 @@ export type CodeProposalObject = BaseObject & {
   failReason?: string | null;
   status:
     | "ready"
+    | "queued"
     | "discussing"
     | "implementing"
     | "done"
@@ -147,6 +148,8 @@ export type ApplyProposalResult = {
   score?: number | null;
   pendingCount?: number | null;
   workspaceRevision?: number | null;
+  commitHash?: string | null;
+  queued?: boolean;
 };
 
 export type ProposalPreview = {
@@ -197,6 +200,7 @@ export const DEFAULT_CONSTANTS: GameConstants = {
 
 const PROPOSAL_STATUSES = new Set([
   "ready",
+  "queued",
   "discussing",
   "implementing",
   "done",

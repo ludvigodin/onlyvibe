@@ -2,7 +2,6 @@ import { Canvas } from "@react-three/fiber";
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { useGameStore } from "../../stores/gameStore";
-import { ActionObjectView } from "./ActionObject";
 import { ChaseCamera } from "./ChaseCamera";
 import { CodeProposalObjectView } from "./CodeProposalObject";
 import { Player } from "./Player";
@@ -46,10 +45,8 @@ function Scene() {
   const objects = useGameStore((s) => s.objects);
   const position = useGameStore((s) => s.position);
   const constants = useGameStore((s) => s.constants);
-  const pendingCount = useGameStore((s) => s.pendingCount);
   const setPosition = useGameStore((s) => s.setPosition);
   const tryApplyProposal = useGameStore((s) => s.tryApplyProposal);
-  const tryExecuteAction = useGameStore((s) => s.tryExecuteAction);
   const refreshChunks = useGameStore((s) => s.refreshChunks);
   const persistProgress = useGameStore((s) => s.persistProgress);
 
@@ -97,13 +94,13 @@ function Scene() {
     }
 
     const state = useGameStore.getState();
-    if (state.mutating) return;
+    // Queuing more ideas is allowed while agents work; only skip ready orbs already triggered.
 
     const radius = state.constants.interactionRadius;
-    const candidates: { id: string; dist: number; kind: "action" | "proposal" }[] =
-      [];
+    const candidates: { id: string; dist: number }[] = [];
 
     for (const obj of state.objects) {
+      if (obj.type !== "proposal" || obj.status !== "ready") continue;
       const dx = obj.position[0] - pos[0];
       const dz = obj.position[2] - pos[2];
       const dist = Math.hypot(dx, dz);
@@ -112,27 +109,14 @@ function Scene() {
         continue;
       }
       if (triggered.current.has(obj.id)) continue;
-
-      if (obj.type === "action") {
-        if (state.pendingCount > 0 && obj.status === "available") {
-          candidates.push({ id: obj.id, dist, kind: "action" });
-        }
-      } else if (obj.type === "proposal") {
-        if (obj.status === "ready") {
-          candidates.push({ id: obj.id, dist, kind: "proposal" });
-        }
-      }
+      candidates.push({ id: obj.id, dist });
     }
 
     if (candidates.length === 0) return;
     candidates.sort((a, b) => a.dist - b.dist || a.id.localeCompare(b.id));
     const chosen = candidates[0];
     triggered.current.add(chosen.id);
-    if (chosen.kind === "action") {
-      void tryExecuteAction(chosen.id);
-    } else {
-      void tryApplyProposal(chosen.id);
-    }
+    void tryApplyProposal(chosen.id);
   };
 
   const previewRadius = constants.interactionRadius * 3;
@@ -145,16 +129,16 @@ function Scene() {
       <Player onMoved={onMoved} />
       <ProjectBillboard />
       {objects.map((obj) => {
-        if (obj.type === "action") {
-          return (
-            <ActionObjectView
-              key={obj.id}
-              object={obj}
-              player={position}
-              visibilityRadius={constants.visibilityRadius}
-              pendingCount={pendingCount}
-            />
-          );
+        if (obj.type !== "proposal") return null;
+        // Taken ideas leave the map while council/OpenCode run; HUD lists them instead.
+        if (
+          obj.status === "queued" ||
+          obj.status === "discussing" ||
+          obj.status === "implementing" ||
+          obj.status === "applying" ||
+          obj.status === "done"
+        ) {
+          return null;
         }
         const dx = obj.position[0] - position[0];
         const dz = obj.position[2] - position[2];

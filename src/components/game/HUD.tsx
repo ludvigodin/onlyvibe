@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getBoardFeed, type BoardMessage } from "../../services/tauri";
 import type { CodeProposalObject } from "../../types/game";
 import { useGameStore } from "../../stores/gameStore";
 import type { WorldObject } from "../../types/game";
 
-function AgentFeed() {
+function useBoardFeed(limit: number) {
   const sessionId = useGameStore((s) => s.sessionId);
   const refreshEpoch = useGameStore((s) => s.refreshEpoch);
   const feedPollEpoch = useGameStore((s) => s.feedPollEpoch);
@@ -15,7 +15,7 @@ function AgentFeed() {
     if (!sessionId) return;
     let cancelled = false;
     const pull = () => {
-      void getBoardFeed(sessionId, 12).then((rows) => {
+      void getBoardFeed(sessionId, limit).then((rows) => {
         if (!cancelled) setMsgs(rows);
       });
     };
@@ -26,8 +26,26 @@ function AgentFeed() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [sessionId, refreshEpoch, feedPollEpoch, mutating]);
+  }, [sessionId, refreshEpoch, feedPollEpoch, mutating, limit]);
 
+  return msgs;
+}
+
+function formatFeedTime(ts: number): string {
+  const ms = ts < 1_000_000_000_000 ? ts * 1000 : ts;
+  try {
+    return new Date(ms).toLocaleTimeString(undefined, {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function AgentFeed() {
+  const msgs = useBoardFeed(12);
   if (!msgs.length) return null;
   return (
     <div className="hud-feed" aria-label="Agent feed">
@@ -38,6 +56,70 @@ function AgentFeed() {
           <span>{m.text}</span>
         </div>
       ))}
+    </div>
+  );
+}
+
+function DebugLogPanel({ onClose }: { onClose: () => void }) {
+  const msgs = useBoardFeed(200);
+  const generationStatus = useGameStore((s) => s.generationStatus);
+  const recoveryStatus = useGameStore((s) => s.recoveryStatus);
+  const mutating = useGameStore((s) => s.mutating);
+  const error = useGameStore((s) => s.error);
+  const lastAppliedTitle = useGameStore((s) => s.lastAppliedTitle);
+  const workspaceRevision = useGameStore((s) => s.workspaceRevision);
+  const objects = useGameStore((s) => s.objects);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [msgs.length]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  return (
+    <div className="hud-debug" role="dialog" aria-label="Debug agent log">
+      <div className="hud-debug-header">
+        <strong>Agent log</strong>
+        <span className="hud-debug-meta">
+          {msgs.length} msgs · rev {workspaceRevision}
+          {mutating ? ` · ${mutatingStatusLabel(objects)}` : ""}
+        </span>
+        <button type="button" className="hud-link" onClick={onClose}>
+          Close
+        </button>
+      </div>
+      <div className="hud-debug-state">
+        {generationStatus && <span>gen: {generationStatus}</span>}
+        {recoveryStatus && <span className="warn">recovery: {recoveryStatus}</span>}
+        {lastAppliedTitle && <span>last: {lastAppliedTitle}</span>}
+        {error && <span className="warn">error: {error}</span>}
+        {!generationStatus && !recoveryStatus && !lastAppliedTitle && !error && (
+          <span>No walk status flags</span>
+        )}
+      </div>
+      <div className="hud-debug-list" ref={listRef}>
+        {msgs.length === 0 ? (
+          <div className="hud-debug-empty">No board messages yet — collect an idea to run the council.</div>
+        ) : (
+          msgs.map((m) => (
+            <div key={m.id} className="hud-debug-line">
+              <span className="hud-debug-ts">{formatFeedTime(m.ts)}</span>
+              <span className="hud-feed-agent">{m.agent}</span>
+              <span className="hud-feed-ch">#{m.channel}</span>
+              <span className="hud-debug-text">{m.text}</span>
+            </div>
+          ))
+        )}
+      </div>
     </div>
   );
 }
@@ -119,6 +201,40 @@ function mutatingStatusLabel(objects: WorldObject[]): string {
   return "Agents working…";
 }
 
+function activeAgentWork(objects: WorldObject[]): CodeProposalObject[] {
+  return objects.filter(
+    (o): o is CodeProposalObject =>
+      o.type === "proposal" &&
+      (o.status === "queued" ||
+        o.status === "discussing" ||
+        o.status === "implementing" ||
+        o.status === "applying"),
+  );
+}
+
+function ActiveAgentsStrip({ items }: { items: CodeProposalObject[] }) {
+  if (!items.length) return null;
+  const running = items.filter((o) => o.status !== "queued").length;
+  const waiting = items.filter((o) => o.status === "queued").length;
+  return (
+    <div className="hud-agents" aria-label="Agents currently working">
+      <div className="hud-agents-title">
+        Agents {running}/2 working
+        {waiting > 0 ? ` · ${waiting} queued` : ""}
+      </div>
+      {items.map((o) => (
+        <div key={o.id} className={`hud-agents-row status-${o.status}`}>
+          <span className="hud-agents-phase">{o.status}</span>
+          <span className="hud-agents-name">{o.text}</span>
+        </div>
+      ))}
+      <p className="hud-agents-hint">
+        Walk into ideas to queue them. Up to 2 run at once; the rest wait in line.
+      </p>
+    </div>
+  );
+}
+
 export function HUD() {
   const score = useGameStore((s) => s.score);
   const distance = useGameStore((s) => s.distance);
@@ -146,6 +262,7 @@ export function HUD() {
   const interactionRadius = useGameStore((s) => s.constants.interactionRadius);
   const retryFailedProposal = useGameStore((s) => s.retryFailedProposal);
   const discardFailedEdits = useGameStore((s) => s.discardFailedEdits);
+  const [debugOpen, setDebugOpen] = useState(false);
 
   const repoName = repoPath.split(/[/\\]/).filter(Boolean).pop() ?? repoPath;
   const nearestFailed = useMemo(() => {
@@ -162,6 +279,7 @@ export function HUD() {
     }
     return best?.obj ?? null;
   }, [objects, position, interactionRadius]);
+  const busyAgents = useMemo(() => activeAgentWork(objects), [objects]);
   const headMoved =
     (error != null && isHeadMovedMessage(error)) ||
     (generationStatus != null && isHeadMovedMessage(generationStatus));
@@ -230,11 +348,21 @@ export function HUD() {
               Retry generation
             </button>
           )}
+          <button
+            type="button"
+            className="hud-link"
+            aria-pressed={debugOpen}
+            onClick={() => setDebugOpen((v) => !v)}
+          >
+            {debugOpen ? "Hide log" : "Debug log"}
+          </button>
           <button type="button" className="hud-link" onClick={returnToStart}>
             Leave walk
           </button>
         </div>
       </div>
+
+      {debugOpen && <DebugLogPanel onClose={() => setDebugOpen(false)} />}
 
       <div className="hud-corner hud-bottom-left">
         {nearestFailed && (
@@ -245,7 +373,8 @@ export function HUD() {
             onRetry={() => void retryFailedProposal(nearestFailed.id)}
           />
         )}
-        <AgentFeed />
+        {!debugOpen && <AgentFeed />}
+        <ActiveAgentsStrip items={busyAgents} />
         {(generationStatus || recoveryStatus || lastAppliedTitle || mutating) && (
           <div className="hud-status">
             {mutating && <span>{mutatingStatusLabel(objects)}</span>}
@@ -290,8 +419,8 @@ export function HUD() {
 
       <div className="hud-corner hud-bottom-center">
         <div className="hud-hint">
-          W/S move · A/D turn · Space jump · drag look · collect to plan/build/verify · Commit saves to
-          local Git
+          W/S move · A/D turn · Space jump · drag look · collect to plan/build/verify · council may
+          commit to local Git
         </div>
       </div>
 

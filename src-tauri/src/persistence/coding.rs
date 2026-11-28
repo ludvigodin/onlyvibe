@@ -365,7 +365,7 @@ impl Database {
     pub fn proposal_meta_for_walk(&self, walk_id: &str) -> AppResult<HashMap<String, ProposalMeta>> {
         let mut stmt = self.conn.prepare(
             "SELECT object_id, id, summary, status FROM code_proposals
-             WHERE walk_id=?1 AND status IN ('ready','discussing','implementing','failed')",
+             WHERE walk_id=?1 AND status IN ('ready','queued','discussing','implementing','failed')",
         )?;
         let rows = stmt.query_map(params![walk_id], |r| {
             Ok((
@@ -420,7 +420,7 @@ impl Database {
         }
         let duplicate: i64 = tx.query_row(
             "SELECT COUNT(*) FROM code_proposals
-             WHERE walk_id=?1 AND title=?2 AND status IN ('ready','discussing','implementing')",
+             WHERE walk_id=?1 AND title=?2 AND status IN ('ready','queued','discussing','implementing')",
             params![proposal.walk_id, proposal.title],
             |r| r.get(0),
         )?;
@@ -811,7 +811,7 @@ impl Database {
         repository_id: &str,
         expected_parent: &str,
         expected_ref: &str,
-        action_id: &str,
+        action_id: Option<&str>,
         dirty_paths: &HashSet<String>,
         now: &str,
     ) -> AppResult<CodeCommitBatchRow> {
@@ -863,7 +863,7 @@ impl Database {
             commit_hash: None,
             error_message: None,
             points_awarded: 0,
-            action_id: Some(action_id.to_string()),
+            action_id: action_id.map(|s| s.to_string()),
             created_at: now.to_string(),
             updated_at: now.to_string(),
         };

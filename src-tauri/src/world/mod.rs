@@ -109,13 +109,12 @@ pub(crate) fn stable_f64(seed: &str, salt: &str) -> f64 {
 
 /// Spawn clearing: no proposal is placed within this radius of the origin or the avatar.
 pub const SPAWN_CLEAR_RADIUS: f64 = 4.0;
-pub const COMMIT_PORTAL_POSITION: (f64, f64) = (8.0, 0.0);
 const PROPOSAL_MIN_RADIUS: f64 = 5.0;
 const PROPOSAL_MAX_RADIUS: f64 = VISIBILITY_RADIUS - 4.0;
 const PROPOSAL_MIN_GAP: f64 = 2.5;
 
-/// Stable ring placement around `(cx, cz)` that avoids occupied spots, the spawn area, the
-/// avatar and the Commit portal. Deterministic for `(seed, key)`.
+/// Stable ring placement around `(cx, cz)` that avoids occupied spots, the spawn area, and the
+/// avatar. Deterministic for `(seed, key)`.
 pub(crate) fn find_free_position_near(
     seed: &str,
     key: &str,
@@ -126,7 +125,6 @@ pub(crate) fn find_free_position_near(
     let avoid = [
         (0.0, 0.0, SPAWN_CLEAR_RADIUS),
         (cx, cz, SPAWN_CLEAR_RADIUS),
-        (COMMIT_PORTAL_POSITION.0, COMMIT_PORTAL_POSITION.1, 3.0),
     ];
     for attempt in 0..32 {
         let angle = std::f64::consts::TAU * stable_f64(seed, &format!("{key}-{attempt}-a"));
@@ -203,43 +201,19 @@ pub(crate) fn place_proposal_object(
     }))
 }
 
-/// Reusable Commit portal: always `available` unless running; never completed.
-fn ensure_commit_portal(db: &Database, walk_id: &str) -> AppResult<()> {
-    let chunk_id = ensure_chunk_row(db, walk_id, 0, 0)?;
-    db.insert_object(&ObjectRow {
-        id: stable_id(walk_id, &["action:commit:home"]),
-        walk_id: walk_id.to_string(),
-        chunk_id,
-        object_type: "action".into(),
-        text: "Commit".into(),
-        points: COMMIT_REWARD,
-        position_x: COMMIT_PORTAL_POSITION.0,
-        position_y: 0.0,
-        position_z: COMMIT_PORTAL_POSITION.1,
-        related_to: "[]".into(),
-        icon: Some("commit".into()),
-        command: Some("commit".into()),
-        status: Some("available".into()),
-        collected: false,
-    })
-}
-
-/// The walk's world around `(x, z)`: the reusable Commit portal plus persisted ready proposals.
-/// No text generation and no network/provider calls here; proposals come from the generation
-/// worker.
+/// The walk's world around `(x, z)`: persisted ready proposals (no Commit portal — council
+/// decides commits). No text generation and no network/provider calls here.
 pub fn ensure_for_walk(
     db: &Database,
     walk: &WalkRow,
     x: f64,
     z: f64,
 ) -> AppResult<Vec<WorldObjectDto>> {
-    ensure_commit_portal(db, &walk.id)?;
     let meta = db.proposal_meta_for_walk(&walk.id)?;
     let objects = db.objects_near(&walk.id, x, z, VISIBILITY_RADIUS + 5.0)?;
     Ok(objects
         .iter()
         .filter_map(|o| match o.object_type.as_str() {
-            "action" => Some(WorldObjectDto::from(o)),
             "proposal" if !o.collected => meta
                 .get(&o.id)
                 .map(|m| WorldObjectDto::from(o).with_proposal(m)),

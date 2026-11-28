@@ -1,9 +1,14 @@
-//! Collect a recommendation: claim task → council → lock paths → implement → ledger.
+//! Collect a recommendation: enqueue for agents → council → implement → ledger → optional commit.
+//!
+//! Walking into an idea always queues it. Up to [`MAX_COUNCILS`] jobs run at once; the rest wait
+//! in `queued` until a slot frees.
 
 use super::council::{self, MAX_COUNCILS};
+use super::commit;
 use super::implement;
 use super::{check_workspace, load_walk_and_repo, reconcile_walk};
 use crate::error::{AppError, AppResult};
+use crate::persistence::BoardTask;
 use crate::state::{now_rfc3339, AppState};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -14,6 +19,8 @@ pub struct ApplyResult {
     pub success: bool,
     pub applied: bool,
     pub already_applied: bool,
+    /// True when the idea was accepted onto the agent queue (may still be waiting for a slot).
+    pub queued: bool,
     pub message: String,
     pub object_id: String,
     pub proposal_id: Option<String>,
@@ -22,6 +29,7 @@ pub struct ApplyResult {
     pub score: Option<i64>,
     pub pending_count: Option<i64>,
     pub workspace_revision: Option<i64>,
+    pub commit_hash: Option<String>,
 }
 
 impl ApplyResult {
@@ -30,6 +38,7 @@ impl ApplyResult {
             success: false,
             applied: false,
             already_applied: false,
+            queued: false,
             message: message.into(),
             object_id: object_id.to_string(),
             proposal_id: None,
@@ -38,6 +47,7 @@ impl ApplyResult {
             score: None,
             pending_count: None,
             workspace_revision: None,
+            commit_hash: None,
         }
     }
 }
@@ -63,7 +73,43 @@ pub(crate) fn apply_proposal_with(
     object_id: &str,
     _fault: Option<Fault>,
 ) -> AppResult<ApplyResult> {
-    let (walk, repo) = load_walk_and_repo(state, session_id)?;
+    let enqueued = enqueue_proposal(state, session_id, object_id)?;
+    if !enqueued.success {
+        return Ok(enqueued);
+    }
+    // Drain what we can now (this idea and any earlier queued work under the cap).
+    let mut last = enqueued;
+    loop {
+        let Some(next) = process_one_queued(state, session_id)? else {
+            break;
+        };
+        last = next;
+        if !last.success && !last.queued {
+            break;
+        }
+        // Keep draining while slots free and queue non-empty.
+        let more = {
+            let db = state.db.lock();
+            db.board_active_councils(session_id)? < MAX_COUNCILS
+                && db
+                    .board_active_task_summaries(session_id)?
+                    .iter()
+                    .any(|(_, s)| s == "queued")
+        };
+        if !more {
+            break;
+        }
+    }
+    Ok(last)
+}
+
+/// Put a ready recommendation on the agent queue (idempotent if already queued).
+pub fn enqueue_proposal(
+    state: &AppState,
+    session_id: &str,
+    object_id: &str,
+) -> AppResult<ApplyResult> {
+    let (walk, _repo) = load_walk_and_repo(state, session_id)?;
     let proposal = {
         let db = state.db.lock();
         db.get_proposal_by_object(object_id)?
@@ -78,102 +124,190 @@ pub(crate) fn apply_proposal_with(
             "This walk is not authorized to apply code changes",
         ));
     }
-    let proposal_id = proposal.id.clone();
-    let title = proposal.title.clone();
-    let summary = proposal.summary.clone();
-    let object_id_owned = proposal.object_id.clone();
-
-    // Already finished.
     if matches!(proposal.status.as_str(), "done" | "applied") {
         let db = state.db.lock();
         let mut r = ApplyResult::failure(object_id, "Already completed");
         r.success = true;
         r.already_applied = true;
-        r.proposal_id = Some(proposal_id);
-        r.title = Some(title);
+        r.proposal_id = Some(proposal.id.clone());
+        r.title = Some(proposal.title.clone());
         r.score = Some(walk.score);
         r.pending_count = Some(db.pending_coding_applications(&walk.id)?);
         r.workspace_revision = Some(walk.workspace_revision);
         return Ok(r);
     }
-
-    // Synchronous council + implement under repo lock for correctness.
-    state.with_repo_lock(&repo.path, || {
-        let fail = |msg: String| {
-            let mut r = ApplyResult::failure(object_id, msg);
-            r.proposal_id = Some(proposal_id.clone());
-            r.title = Some(title.clone());
-            r
-        };
-
-        if let Some(msg) = reconcile_walk(state, &walk.id)? {
-            return Ok(fail(msg));
-        }
-
-        let walk = match super::sync_head_if_clean(state, &walk) {
-            Ok(w) => w,
-            Err(e) => return Ok(fail(e.to_string())),
-        };
-
-        let (walk, proposal, ledger, locks, open_batches) = {
-            let db = state.db.lock();
-            let walk = db
-                .get_walk(&walk.id)?
-                .ok_or_else(|| AppError::NotFound("walk not found".into()))?;
-            let proposal = db
-                .get_proposal(&proposal_id)?
-                .ok_or_else(|| AppError::NotFound("proposal not found".into()))?;
-            let ledger = db.applied_ledger(&walk.id)?;
-            let locks = db.board_active_lock_paths(&walk.id)?;
-            let open = db.open_commit_batches(&walk.id)?;
-            (walk, proposal, ledger, locks, open)
-        };
-
-        if matches!(proposal.status.as_str(), "done" | "applied") {
-            let db = state.db.lock();
-            let mut r = ApplyResult::failure(object_id, "Already completed");
-            r.success = true;
-            r.already_applied = true;
-            r.proposal_id = Some(proposal_id.clone());
-            r.title = Some(title.clone());
-            r.score = Some(walk.score);
-            r.pending_count = Some(db.pending_coding_applications(&walk.id)?);
-            r.workspace_revision = Some(walk.workspace_revision);
-            return Ok(r);
-        }
-        if proposal.status != "ready" || proposal.base_revision != walk.workspace_revision {
-            return Ok(fail(format!(
+    if proposal.status == "queued"
+        || proposal.status == "discussing"
+        || proposal.status == "implementing"
+    {
+        return Ok(ApplyResult {
+            success: true,
+            applied: false,
+            already_applied: false,
+            queued: true,
+            message: format!("Already queued: {}", proposal.title),
+            object_id: object_id.to_string(),
+            proposal_id: Some(proposal.id),
+            title: Some(proposal.title),
+            points_awarded: 0,
+            score: Some(walk.score),
+            pending_count: None,
+            workspace_revision: Some(walk.workspace_revision),
+            commit_hash: None,
+        });
+    }
+    if proposal.status != "ready" || proposal.base_revision != walk.workspace_revision {
+        return Ok(ApplyResult::failure(
+            object_id,
+            format!(
                 "Recommendation is {}; new options are being generated",
                 if proposal.status == "ready" {
                     "stale"
                 } else {
                     proposal.status.as_str()
                 }
-            )));
-        }
-        if !open_batches.is_empty() {
-            return Ok(fail(
-                "A commit is pending; walk into Commit before collecting more".into(),
+            ),
+        ));
+    }
+
+    {
+        let db = state.db.lock();
+        let open = db.open_commit_batches(&walk.id)?;
+        if !open.is_empty() {
+            return Ok(ApplyResult::failure(
+                object_id,
+                "A previous Git commit is still recovering — wait or resolve recovery before collecting more",
             ));
         }
-        if let Err(e) = check_workspace(&repo.path, &walk, &ledger, &locks) {
+        db.board_enqueue_collect(&walk.id, &proposal.id)?;
+        let _ = db.board_post(
+            &walk.id,
+            "system",
+            "queue",
+            &format!("Queued: {}", proposal.title),
+        );
+    }
+
+    Ok(ApplyResult {
+        success: true,
+        applied: false,
+        already_applied: false,
+        queued: true,
+        message: format!("Queued for agents: {}", proposal.title),
+        object_id: object_id.to_string(),
+        proposal_id: Some(proposal.id),
+        title: Some(proposal.title),
+        points_awarded: 0,
+        score: Some(walk.score),
+        pending_count: None,
+        workspace_revision: Some(walk.workspace_revision),
+        commit_hash: None,
+    })
+}
+
+/// Claim the next queued idea (if under the concurrency cap) and run council → commit.
+/// Returns `None` when the queue is empty or all slots are busy.
+pub fn process_one_queued(
+    state: &AppState,
+    session_id: &str,
+) -> AppResult<Option<ApplyResult>> {
+    let (walk, repo) = load_walk_and_repo(state, session_id)?;
+    let task = {
+        let db = state.db.lock();
+        db.board_claim_next_queued(&walk.id, "council", MAX_COUNCILS)?
+    };
+    let Some(task) = task else {
+        return Ok(None);
+    };
+    let proposal = {
+        let db = state.db.lock();
+        db.get_proposal(&task.proposal_id)?
+            .ok_or_else(|| AppError::NotFound("proposal not found".into()))?
+    };
+    let object_id = proposal.object_id.clone();
+    let result = run_claimed_pipeline(state, &walk.id, &repo.path, &repo.id, &task, &proposal)?;
+    Ok(Some(result.with_object(&object_id)))
+}
+
+trait WithObject {
+    fn with_object(self, object_id: &str) -> Self;
+}
+
+impl WithObject for ApplyResult {
+    fn with_object(mut self, object_id: &str) -> Self {
+        self.object_id = object_id.to_string();
+        self
+    }
+}
+
+fn run_claimed_pipeline(
+    state: &AppState,
+    walk_id: &str,
+    repo_path: &str,
+    repo_id: &str,
+    task: &BoardTask,
+    proposal: &crate::persistence::CodeProposalRow,
+) -> AppResult<ApplyResult> {
+    let proposal_id = proposal.id.clone();
+    let title = proposal.title.clone();
+    let summary = proposal.summary.clone();
+    let object_id = proposal.object_id.clone();
+
+    state.with_repo_lock(repo_path, || {
+        let fail = |msg: String| {
+            let mut r = ApplyResult::failure(&object_id, msg);
+            r.proposal_id = Some(proposal_id.clone());
+            r.title = Some(title.clone());
+            r
+        };
+
+        if let Some(msg) = reconcile_walk(state, walk_id)? {
+            let db = state.db.lock();
+            let _ = db.board_fail_task(&proposal_id, &msg);
+            return Ok(fail(msg));
+        }
+
+        let walk = {
+            let db = state.db.lock();
+            db.get_walk(walk_id)?
+                .ok_or_else(|| AppError::NotFound("walk not found".into()))?
+        };
+        let walk = match super::sync_head_if_clean(state, &walk) {
+            Ok(w) => w,
+            Err(e) => {
+                let db = state.db.lock();
+                let _ = db.board_fail_task(&proposal_id, &e.to_string());
+                return Ok(fail(e.to_string()));
+            }
+        };
+
+        let (ledger, locks, open_batches) = {
+            let db = state.db.lock();
+            (
+                db.applied_ledger(walk_id)?,
+                db.board_active_lock_paths(walk_id)?,
+                db.open_commit_batches(walk_id)?,
+            )
+        };
+        if !open_batches.is_empty() {
+            let db = state.db.lock();
+            // Put back on queue — commit recovery shouldn't lose the player's collect.
+            let _ = db.board_set_task_status(task.id, "queued");
+            let _ = db.set_proposal_status(&proposal_id, "queued", &now_rfc3339());
+            return Ok(fail(
+                "A previous Git commit is still recovering — agents will retry this idea shortly"
+                    .into(),
+            ));
+        }
+        if let Err(e) = check_workspace(repo_path, &walk, &ledger, &locks) {
+            let db = state.db.lock();
+            let _ = db.board_fail_task(&proposal_id, &e.to_string());
             return Ok(fail(e.to_string()));
         }
 
-        // Claim council slot.
-        let task = {
-            let db = state.db.lock();
-            db.board_claim_task(&walk.id, &proposal_id, "council", MAX_COUNCILS)?
-        };
-        let Some(task) = task else {
-            return Ok(fail(
-                "Too many agents are already working (max 2). Try again shortly.".into(),
-            ));
-        };
-
         let plan = match council::deliberate(
             state,
-            &walk.id,
+            walk_id,
             &walk.seed,
             &proposal_id,
             &title,
@@ -187,12 +321,11 @@ pub(crate) fn apply_proposal_with(
             }
         };
 
-        // Path locks then implement.
         if let Err(e) = {
             let db = state.db.lock();
             db.board_set_task_status(task.id, "implementing")?;
             db.set_proposal_status(&proposal_id, "implementing", &now_rfc3339())?;
-            db.board_lock_paths(&walk.id, task.id, &plan.paths)
+            db.board_lock_paths(walk_id, task.id, &plan.paths)
         } {
             let db = state.db.lock();
             let _ = db.board_fail_task(&proposal_id, &e.to_string());
@@ -200,13 +333,13 @@ pub(crate) fn apply_proposal_with(
         }
 
         let allowed: HashSet<String> = plan.paths.iter().cloned().collect();
-        if let Err(e) = implement::write_changes(&repo.path, &walk.seed, &title, &plan) {
+        if let Err(e) = implement::write_changes(repo_path, &walk.seed, &title, &plan) {
             let err = e.to_string();
             let db = state.db.lock();
             let _ = db.board_release_locks(task.id);
             let _ = db.board_fail_task(&proposal_id, &err);
             if err == "needs_opencode" {
-                let _ = db.set_generation_status(&walk.id, Some("needs_opencode"));
+                let _ = db.set_generation_status(walk_id, Some("needs_opencode"));
                 return Ok(fail(err));
             }
             return Ok(fail(format!("Implement failed: {err}")));
@@ -214,15 +347,14 @@ pub(crate) fn apply_proposal_with(
         {
             let db = state.db.lock();
             let _ = db.board_post(
-                &walk.id,
+                walk_id,
                 "implementer",
                 "build",
                 &format!("Wrote changes for: {title}"),
             );
         }
 
-        // Council verify: run the project (plan.verify or auto-detected) before awarding.
-        let verified = match super::verify::run(state, &walk.id, &repo.path, &plan) {
+        let verified = match super::verify::run(state, walk_id, repo_path, &plan) {
             Ok(v) => v,
             Err(e) => {
                 let db = state.db.lock();
@@ -241,7 +373,7 @@ pub(crate) fn apply_proposal_with(
             )));
         }
 
-        let path_hashes = match implement::snapshot_dirty(&repo.path, &allowed) {
+        let path_hashes = match implement::snapshot_dirty(repo_path, &allowed) {
             Ok(h) => h,
             Err(e) => {
                 let db = state.db.lock();
@@ -253,38 +385,86 @@ pub(crate) fn apply_proposal_with(
 
         let result = implement::finalize(
             state,
-            &walk.id,
+            walk_id,
             &proposal_id,
-            &object_id_owned,
+            &object_id,
             &path_hashes,
             walk.workspace_revision,
         );
 
-        let db = state.db.lock();
-        let _ = db.board_release_locks(task.id);
+        {
+            let db = state.db.lock();
+            let _ = db.board_release_locks(task.id);
+        }
         match result {
             Ok(finalized) => {
-                let _ = db.board_post(
-                    &walk.id,
-                    "verifier",
-                    "verify",
-                    &format!("Accepted: {title} ({})", verified.summary),
-                );
-                Ok(ApplyResult {
+                {
+                    let db = state.db.lock();
+                    let _ = db.board_post(
+                        walk_id,
+                        "verifier",
+                        "verify",
+                        &format!("Accepted: {title} ({})", verified.summary),
+                    );
+                }
+                let mut out = ApplyResult {
                     success: true,
                     applied: !finalized.already_applied,
                     already_applied: finalized.already_applied,
+                    queued: false,
                     message: format!("Built + verified: {title}"),
-                    object_id: object_id.to_string(),
+                    object_id: object_id.clone(),
                     proposal_id: Some(proposal_id.clone()),
                     title: Some(title.clone()),
                     points_awarded: finalized.points_awarded,
                     score: Some(finalized.score),
                     pending_count: Some(finalized.pending_count),
                     workspace_revision: Some(finalized.workspace_revision),
-                })
+                    commit_hash: None,
+                };
+                if plan.commit && !finalized.already_applied {
+                    let committed =
+                        commit::commit_pending_under_lock(state, walk_id, repo_path, repo_id)?;
+                    if committed.success {
+                        out.commit_hash = committed.commit_hash;
+                        out.score = committed.score.or(out.score);
+                        out.pending_count = committed.pending_count.or(out.pending_count);
+                        out.message = format!("Built + verified + committed: {title}");
+                        let db = state.db.lock();
+                        let _ = db.board_post(
+                            walk_id,
+                            "critic",
+                            "commit",
+                            &format!(
+                                "Committed {}",
+                                out.commit_hash
+                                    .as_deref()
+                                    .map(|h| &h[..h.len().min(8)])
+                                    .unwrap_or("?")
+                            ),
+                        );
+                    } else {
+                        out.message = format!(
+                            "Built + verified: {title}. Commit deferred: {}",
+                            committed.message
+                        );
+                        out.pending_count = committed.pending_count.or(out.pending_count);
+                        out.score = committed.score.or(out.score);
+                    }
+                } else if !plan.commit {
+                    let db = state.db.lock();
+                    let _ = db.board_post(
+                        walk_id,
+                        "critic",
+                        "commit",
+                        "Plan left changes uncommitted for a follow-up",
+                    );
+                    out.message = format!("Built + verified (uncommitted): {title}");
+                }
+                Ok(out)
             }
             Err(e) => {
+                let db = state.db.lock();
                 let _ = db.board_fail_task(&proposal_id, &e.to_string());
                 Ok(fail(format!("Implement failed: {e}")))
             }

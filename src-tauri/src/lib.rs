@@ -34,7 +34,6 @@ pub fn run() {
             commands::load_walk,
             commands::save_walk,
             commands::generate_chunk,
-            commands::execute_action,
             commands::apply_proposal,
             commands::retry_failed_proposal,
             commands::discard_failed_edits,

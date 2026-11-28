@@ -541,6 +541,88 @@ code {
   margin-right: 0.35rem;
 }
 
+.hud-debug {
+  position: absolute;
+  z-index: 4;
+  top: 3.75rem;
+  right: 1rem;
+  left: auto;
+  width: min(42rem, calc(100vw - 2rem));
+  max-height: min(70vh, 36rem);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: 14px;
+  background: var(--glass-grain), var(--glass-strong);
+  border: 1px solid rgba(26, 34, 40, 0.12);
+  box-shadow: 0 12px 40px rgba(20, 28, 24, 0.18);
+  pointer-events: auto;
+  color: var(--ink);
+  font-size: 0.8rem;
+}
+
+.hud-debug-header {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.hud-debug-meta {
+  color: var(--muted);
+  flex: 1;
+  min-width: 8rem;
+}
+
+.hud-debug-state {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.85rem;
+  color: var(--muted);
+  font-size: 0.74rem;
+}
+
+.hud-debug-state .warn,
+.hud-debug-empty {
+  color: var(--danger);
+}
+
+.hud-debug-list {
+  overflow: auto;
+  flex: 1;
+  min-height: 12rem;
+  max-height: calc(70vh - 6rem);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding-right: 0.25rem;
+}
+
+.hud-debug-line {
+  display: grid;
+  grid-template-columns: 4.6rem auto auto 1fr;
+  gap: 0.35rem 0.45rem;
+  align-items: start;
+  line-height: 1.35;
+}
+
+.hud-debug-ts {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.72rem;
+}
+
+.hud-debug-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.hud-debug-empty {
+  color: var(--muted);
+  padding: 1rem 0.25rem;
+}
+
 .hud-status .warn {
   color: var(--danger);
 }
@@ -643,6 +725,60 @@ code {
   border-radius: inherit;
   background: var(--accent);
   transition: width 0.12s ease-out;
+}
+
+.hud-agents {
+  pointer-events: none;
+  max-width: min(28rem, 92vw);
+  background: var(--glass-grain), var(--glass-strong);
+  border-radius: 12px;
+  padding: 0.5rem 0.7rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.8rem;
+  color: var(--ink);
+  border: 1px solid rgba(107, 79, 168, 0.28);
+}
+
+.hud-agents-title {
+  font-weight: 650;
+  font-size: 0.78rem;
+}
+
+.hud-agents-row {
+  display: flex;
+  gap: 0.45rem;
+  align-items: baseline;
+  line-height: 1.3;
+}
+
+.hud-agents-phase {
+  font-weight: 600;
+  text-transform: lowercase;
+  min-width: 6.2rem;
+  color: #6b4fa8;
+}
+
+.hud-agents-row.status-queued .hud-agents-phase {
+  color: #4a6d8c;
+}
+
+.hud-agents-row.status-implementing .hud-agents-phase,
+.hud-agents-row.status-applying .hud-agents-phase {
+  color: #c47a28;
+}
+
+.hud-agents-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hud-agents-hint {
+  margin: 0.15rem 0 0;
+  color: var(--muted);
+  font-size: 0.72rem;
 }
 
 .hud-recover {

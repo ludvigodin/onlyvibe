@@ -24,6 +24,16 @@ export function proposalStatusVisual(
         opacity: 1,
         emissive: 0.24,
       };
+    case "queued":
+      return {
+        color: "#4a6d8c",
+        accent: "#9eb6c9",
+        label: "queued",
+        bob: 0.04,
+        spin: 0.12,
+        opacity: 0.9,
+        emissive: 0.14,
+      };
     case "discussing":
       return {
         color: "#6b4fa8",

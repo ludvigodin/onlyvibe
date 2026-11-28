@@ -5,7 +5,6 @@ import type {
   DiscardFailedResult,
   RetryFailedResult,
   CreateWalkOptions,
-  ExecuteActionResult,
   GitStatus,
   NearbyWorld,
   OpenRepositoryResult,
@@ -241,11 +240,3 @@ export async function repinCodingHead(sessionId: string): Promise<WalkState> {
   return invoke<WalkState>("repin_coding_head", { sessionId });
 }
 
-export async function executeAction(
-  sessionId: string,
-  actionId: string,
-): Promise<ExecuteActionResult> {
-  return invoke<ExecuteActionResult>("execute_action", {
-    args: { sessionId, actionId },
-  });
-}

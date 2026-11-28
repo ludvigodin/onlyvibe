@@ -4,6 +4,7 @@ import type { WorldObject } from "../types/game";
 const CLIENT_ONLY_PROPOSAL = new Set(["applying"]);
 const CLIENT_ONLY_ACTION = new Set(["running"]);
 const SERVER_PIPELINE_PROPOSAL = new Set([
+  "queued",
   "discussing",
   "implementing",
   "failed",

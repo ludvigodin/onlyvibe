@@ -1,13 +1,13 @@
 //! End-to-end recommender → council → implement → commit tests (fixture agents).
 
 use super::apply::apply_proposal;
-use super::commit::execute_coding_commit;
 use super::*;
 use serde_json;
 use crate::persistence::WalkRow;
 use crate::repository;
-use crate::world::{self, stable_id};
+use crate::world;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Once;
 use tempfile::TempDir;
@@ -26,7 +26,6 @@ struct Fixture {
     repo_dir: TempDir,
     state: AppState,
     walk_id: String,
-    action_id: String,
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -70,7 +69,6 @@ fn setup() -> Fixture {
     let (info, status) = repository::enroll_coding_repository(&repo_path).unwrap();
     let now = now_rfc3339();
     let walk_id = "coding-walk".to_string();
-    let action_id = stable_id(&walk_id, &["action:commit:home"]);
     {
         let db = state.db.lock();
         let reg = repository::register_coding_repository(&db, &info, status).unwrap();
@@ -90,7 +88,6 @@ fn setup() -> Fixture {
         repo_dir,
         state,
         walk_id,
-        action_id,
     }
 }
 
@@ -120,10 +117,6 @@ impl Fixture {
     fn collect(&self, object_id: &str) -> apply::ApplyResult {
         apply_proposal(&self.state, &self.walk_id, object_id).unwrap()
     }
-
-    fn commit(&self) -> commit::ExecuteActionResult {
-        execute_coding_commit(&self.state, &self.walk_id, &self.action_id).unwrap()
-    }
 }
 
 #[test]
@@ -141,7 +134,7 @@ fn fixture_recommender_creates_ready_tasks_without_touching_repo() {
 }
 
 #[test]
-fn collect_runs_council_implements_verifies_and_awards_once() {
+fn collect_runs_council_implements_verifies_commits_and_awards() {
     let f = setup();
     f.generate();
     let obj = f.ready_object();
@@ -149,37 +142,35 @@ fn collect_runs_council_implements_verifies_and_awards_once() {
     assert!(first.success, "{}", first.message);
     assert!(first.applied);
     assert_eq!(first.points_awarded, world::PROPOSAL_REWARD);
+    assert!(
+        first.commit_hash.is_some(),
+        "fixture council commits after verify: {}",
+        first.message
+    );
     assert!(fs::read_to_string(f.repo().join("src/a.rs"))
         .unwrap()
         .contains("onlyvibe implement"));
     assert!(fs::read_to_string(f.repo().join("src/b.ts"))
         .unwrap()
         .contains("onlyvibe implement"));
+    assert!(git(f.repo(), &["status", "--porcelain"]).is_empty());
     let db = f.state.db.lock();
     let ledger = db.applied_ledger(&f.walk_id).unwrap();
-    assert!(ledger.contains_key("src/a.rs") && ledger.contains_key("src/b.ts"));
+    assert!(ledger.is_empty(), "committed apps leave the applied ledger");
     let feed = db.board_feed(&f.walk_id, 50).unwrap();
     assert!(feed.iter().any(|m| m.agent == "architect"));
     assert!(feed.iter().any(|m| m.channel == "plan"));
     assert!(feed.iter().any(|m| m.channel == "verify"));
+    assert!(feed.iter().any(|m| m.channel == "commit"));
     drop(db);
 
     let again = f.collect(&obj);
     assert!(again.success && again.already_applied);
     assert_eq!(again.points_awarded, 0);
-    assert_eq!(f.walk().score, world::PROPOSAL_REWARD);
-}
-
-#[test]
-fn implement_then_commit_verifies() {
-    let f = setup();
-    f.generate();
-    let obj = f.ready_object();
-    assert!(f.collect(&obj).success);
-    let result = f.commit();
-    assert!(result.success, "{}", result.message);
-    assert_eq!(f.walk().score, world::PROPOSAL_REWARD + world::COMMIT_REWARD);
-    assert!(git(f.repo(), &["status", "--porcelain"]).is_empty());
+    assert_eq!(
+        f.walk().score,
+        world::PROPOSAL_REWARD + world::COMMIT_REWARD
+    );
 }
 
 #[test]
@@ -193,7 +184,7 @@ fn council_cap_blocks_third_concurrent_claim() {
         .into_iter()
         .collect();
     assert!(metas.len() >= 3);
-    // Manually claim two tasks as discussing.
+    // Manually claim two tasks as discussing — a third stays claimable only via the queue.
     let p0 = &metas[0].1.proposal_id;
     let p1 = &metas[1].1.proposal_id;
     assert!(db
@@ -209,6 +200,18 @@ fn council_cap_blocks_third_concurrent_claim() {
         .board_claim_task(&f.walk_id, p2, "council", 2)
         .unwrap()
         .is_none());
+    db.board_enqueue_collect(&f.walk_id, p2).unwrap();
+    assert!(db
+        .board_claim_next_queued(&f.walk_id, "council", 2)
+        .unwrap()
+        .is_none());
+    // Free a slot — queued idea should start.
+    db.board_fail_task(p0, "test free slot").unwrap();
+    let started = db
+        .board_claim_next_queued(&f.walk_id, "council", 2)
+        .unwrap()
+        .expect("queued task should start when a slot frees");
+    assert_eq!(started.proposal_id, *p2);
 }
 
 #[test]
@@ -259,12 +262,14 @@ fn failed_collect_discard_retry_and_recollect() {
         steps: vec![],
         paths: vec!["src/a.rs".into(), "src/b.ts".into()],
         verify: vec![vec!["true".into()]],
+        commit: false,
     };
     let raw = serde_json::to_string(&serde_json::json!({
         "goal": plan.goal,
         "steps": plan.steps,
         "paths": plan.paths,
         "verify": plan.verify,
+        "commit": plan.commit,
         "proposal_id": proposal.id,
     }))
     .unwrap();

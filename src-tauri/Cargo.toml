@@ -26,7 +26,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "blo
 sha2 = "0.10"
 hex = "0.4"
 keyring = "3"
-similar = "2"
 
 # Native credential stores. Without a platform feature, keyring uses a non-persistent
 # mock store; the app additionally verifies a read-back and otherwise stays session-only.

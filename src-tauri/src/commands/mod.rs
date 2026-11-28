@@ -424,21 +424,6 @@ pub fn generate_chunk(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ExecuteActionArgs {
-    pub session_id: String,
-    pub action_id: String,
-}
-
-#[tauri::command]
-pub fn execute_action(
-    state: State<'_, AppState>,
-    args: ExecuteActionArgs,
-) -> Result<coding::commit::ExecuteActionResult, AppError> {
-    coding::commit::execute_coding_commit(&state, &args.session_id, &args.action_id)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ApplyProposalArgs {
     pub session_id: String,
     pub object_id: String,

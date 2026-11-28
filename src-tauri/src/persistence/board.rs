@@ -171,6 +171,124 @@ impl Database {
         )?)
     }
 
+    /// Titles + statuses of queued + in-flight council tasks (HUD / capacity copy).
+    pub fn board_active_task_summaries(&self, walk_id: &str) -> AppResult<Vec<(String, String)>> {
+        let n = now_ms();
+        let mut stmt = self.conn.prepare(
+            "SELECT COALESCE(t.title, p.title), t.status
+             FROM board_tasks t
+             LEFT JOIN code_proposals p ON p.id = t.proposal_id
+             WHERE t.walk_id=?1
+               AND t.status IN ('queued','claimed','discussing','implementing')
+               AND (t.lease IS NULL OR t.lease > ?2 OR t.status='queued')
+             ORDER BY t.id ASC",
+        )?;
+        let rows = stmt.query_map(params![walk_id, n], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Player collect: move a ready/open task onto the agent queue.
+    pub fn board_enqueue_collect(&self, walk_id: &str, proposal_id: &str) -> AppResult<()> {
+        let now = crate::state::now_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
+        let status: String = tx.query_row(
+            "SELECT status FROM code_proposals WHERE id=?1 AND walk_id=?2",
+            params![proposal_id, walk_id],
+            |r| r.get(0),
+        )?;
+        if status != "ready" {
+            return Err(AppError::msg(format!("proposal is {status}, not ready")));
+        }
+        let updated = tx.execute(
+            "UPDATE board_tasks SET status='queued', owner=NULL, lease=NULL
+             WHERE proposal_id=?1 AND walk_id=?2 AND status IN ('open','queued')",
+            params![proposal_id, walk_id],
+        )?;
+        if updated == 0 {
+            return Err(AppError::msg("no open board task for proposal"));
+        }
+        tx.execute(
+            "UPDATE code_proposals SET status='queued', updated_at=?1 WHERE id=?2 AND status='ready'",
+            params![now, proposal_id],
+        )?;
+        tx.execute(
+            "UPDATE world_objects SET status='queued'
+             WHERE id=(SELECT object_id FROM code_proposals WHERE id=?1)",
+            params![proposal_id],
+        )?;
+        tx.commit()?;
+        let _ = self.board_post(
+            walk_id,
+            "system",
+            "queue",
+            &format!("Queued for agents: {proposal_id}"),
+        );
+        Ok(())
+    }
+
+    /// Claim the oldest queued task when under the concurrent council cap.
+    pub fn board_claim_next_queued(
+        &self,
+        walk_id: &str,
+        owner: &str,
+        max_councils: i64,
+    ) -> AppResult<Option<BoardTask>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let n = now_ms();
+        // Expired in-flight → back on the queue (player already collected them).
+        tx.execute(
+            "UPDATE board_tasks SET status='queued', owner=NULL, lease=NULL
+             WHERE walk_id=?1 AND status IN ('claimed','discussing','implementing')
+               AND lease IS NOT NULL AND lease < ?2",
+            params![walk_id, n],
+        )?;
+        tx.execute(
+            "UPDATE code_proposals SET status='queued', updated_at=?1
+             WHERE walk_id=?2 AND id IN (
+               SELECT proposal_id FROM board_tasks WHERE walk_id=?2 AND status='queued'
+             ) AND status IN ('discussing','implementing','claimed')",
+            params![crate::state::now_rfc3339(), walk_id],
+        )?;
+        let active: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM board_tasks
+             WHERE walk_id=?1 AND status IN ('claimed','discussing','implementing')
+               AND (lease IS NULL OR lease > ?2)",
+            params![walk_id, n],
+            |r| r.get(0),
+        )?;
+        if active >= max_councils {
+            return Ok(None);
+        }
+        let next: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, proposal_id FROM board_tasks
+                 WHERE walk_id=?1 AND status='queued' ORDER BY id ASC LIMIT 1",
+                params![walk_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((task_id, proposal_id)) = next else {
+            return Ok(None);
+        };
+        tx.execute(
+            "UPDATE board_tasks SET status='discussing', owner=?1, lease=?2 WHERE id=?3",
+            params![owner, n + TASK_LEASE_MS, task_id],
+        )?;
+        tx.execute(
+            "UPDATE code_proposals SET status='discussing', updated_at=?1 WHERE id=?2",
+            params![crate::state::now_rfc3339(), proposal_id],
+        )?;
+        tx.execute(
+            "UPDATE world_objects SET status='discussing'
+             WHERE id=(SELECT object_id FROM code_proposals WHERE id=?1)",
+            params![proposal_id],
+        )?;
+        tx.commit()?;
+        self.board_task_for_proposal(&proposal_id)
+    }
+
     /// Claim an open task for a council. Returns None if already claimed or at capacity.
     pub fn board_claim_task(
         &self,
@@ -181,7 +299,7 @@ impl Database {
     ) -> AppResult<Option<BoardTask>> {
         let tx = self.conn.unchecked_transaction()?;
         let n = now_ms();
-        // Expire stale claims.
+        // Expire stale claims back to queued if the player already took them, else open.
         tx.execute(
             "UPDATE board_tasks SET status='open', owner=NULL, lease=NULL
              WHERE walk_id=?1 AND status IN ('claimed','discussing','implementing') AND lease IS NOT NULL AND lease < ?2",
@@ -199,14 +317,15 @@ impl Database {
         }
         let updated = tx.execute(
             "UPDATE board_tasks SET status='discussing', owner=?1, lease=?2
-             WHERE proposal_id=?3 AND walk_id=?4 AND status='open'",
+             WHERE proposal_id=?3 AND walk_id=?4 AND status IN ('open','queued')",
             params![owner, n + TASK_LEASE_MS, proposal_id, walk_id],
         )?;
         if updated == 0 {
             return Ok(None);
         }
         tx.execute(
-            "UPDATE code_proposals SET status='discussing', updated_at=?1 WHERE id=?2 AND status='ready'",
+            "UPDATE code_proposals SET status='discussing', updated_at=?1
+             WHERE id=?2 AND status IN ('ready','queued')",
             params![crate::state::now_rfc3339(), proposal_id],
         )?;
         tx.execute(

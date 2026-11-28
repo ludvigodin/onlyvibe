@@ -10,6 +10,10 @@ pub const MAX_COUNCILS: i64 = 2;
 pub const ROLES: [&str; 3] = ["architect", "builder", "critic"];
 const MAX_TURNS: usize = 9;
 
+fn default_commit() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgreedPlan {
     pub goal: String,
@@ -18,6 +22,9 @@ pub struct AgreedPlan {
     /// Argv-only commands to run in the repo after implement (e.g. `["cargo","test"]`).
     #[serde(default)]
     pub verify: Vec<Vec<String>>,
+    /// When true (default), create a local Git commit after verify succeeds.
+    #[serde(default = "default_commit")]
+    pub commit: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,13 +80,16 @@ pub fn deliberate(
              - verify[][] optional argv-only commands to prove the project works \
              (e.g. [[\"cargo\",\"test\"]], [[\"npm\",\"test\"]], [[\"pytest\",\"-q\"]]). \
              Prefer real project checks over nothing. No shell metacharacters.\n\
+             - commit (bool): true to create a local Git commit after verify (usual); \
+             false only when edits should stay uncommitted for a follow-up task.\n\
              Respond JSON only.",
             inbox.join("\n")
         );
         let content = llm::chat_json(
             &key,
             "You are an OnlyVibe board agent. Coordinate via short messages. \
-             Plans must be runnable: include verify commands that exercise the project. Never invent secrets.",
+             Plans must be runnable: include verify commands that exercise the project. \
+             Decide whether to commit after verify. Never invent secrets.",
             &user,
         )?;
         let turn_msg: TurnEnvelope = serde_json::from_str(&content)
@@ -120,6 +130,7 @@ fn fixture_council(
         ],
         paths: vec!["src/a.rs".into(), "src/b.ts".into()],
         verify: vec![vec!["true".into()]],
+        commit: true,
     };
     drop(db);
     finalize_plan(state, walk_id, proposal_id, "critic", plan)
@@ -144,17 +155,27 @@ fn finalize_plan(
         steps: plan.steps,
         paths,
         verify: plan.verify,
+        commit: plan.commit,
     };
     let value = serde_json::to_string(&json!({
         "goal": plan.goal,
         "steps": plan.steps,
         "paths": plan.paths,
         "verify": plan.verify,
+        "commit": plan.commit,
         "proposal_id": proposal_id,
     }))
     .map_err(|e| AppError::msg(e.to_string()))?;
     let db = state.db.lock();
     db.board_set_fact(walk_id, &format!("plan:{proposal_id}"), &value, agent)?;
-    db.board_post(walk_id, agent, "plan", &format!("Agreed plan: {}", plan.goal))?;
+    db.board_post(
+        walk_id,
+        agent,
+        "plan",
+        &format!(
+            "Agreed plan: {} (commit={})",
+            plan.goal, plan.commit
+        ),
+    )?;
     Ok(plan)
 }

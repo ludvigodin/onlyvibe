@@ -5,7 +5,6 @@ import {
   retryFailedProposal as retryFailedProposalApi,
   bootstrapCodingRepository,
   createWalk,
-  executeAction as executeActionApi,
   generateChunk,
   loadWalk,
   openCodingRepository,
@@ -81,7 +80,6 @@ type GameStore = {
   tryApplyProposal: (objectId: string) => Promise<void>;
   retryFailedProposal: (objectId: string) => Promise<void>;
   discardFailedEdits: (objectId: string) => Promise<void>;
-  tryExecuteAction: (actionId: string) => Promise<void>;
   setPaused: (paused: boolean) => Promise<void>;
   retryGeneration: () => Promise<void>;
   continueOnCurrentHead: () => Promise<void>;
@@ -327,16 +325,29 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   tryApplyProposal: async (objectId) => {
-    const { sessionId, mutating } = get();
-    if (!sessionId || mutating) return;
+    const { sessionId } = get();
+    if (!sessionId) return;
+    // Allow queuing more ideas while agents work — only skip if this orb is already claimed.
+    const existing = get().objects.find((o) => o.id === objectId);
+    if (
+      existing &&
+      existing.type === "proposal" &&
+      (existing.status === "queued" ||
+        existing.status === "discussing" ||
+        existing.status === "implementing" ||
+        existing.status === "applying")
+    ) {
+      return;
+    }
 
     set((s) => ({
       mutating: true,
       objects: s.objects.map((o) =>
         o.id === objectId && o.type === "proposal"
-          ? { ...o, status: "applying" as const }
+          ? { ...o, status: "queued" as const }
           : o,
       ),
+      error: null,
     }));
 
     try {
@@ -350,11 +361,21 @@ export const useGameStore = create<GameStore>((set, get) => ({
           pendingCount: result.pendingCount ?? s.pendingCount,
           workspaceRevision: result.workspaceRevision ?? s.workspaceRevision,
           lastAppliedTitle: result.title ?? s.lastAppliedTitle,
+          lastCommitHash: result.commitHash ?? s.lastCommitHash,
           tombstones: tombs,
           objects: s.objects.filter((o) => o.id !== objectId),
           error: null,
         }));
         await get().refreshChunks();
+      } else if (result.success && result.queued) {
+        // Still on the queue or agents picked it up — refresh statuses from the board.
+        set((s) => ({
+          mutating: false,
+          score: result.score ?? s.score,
+          workspaceRevision: result.workspaceRevision ?? s.workspaceRevision,
+          error: null,
+        }));
+        await get().refreshChunks({ quiet: true });
       } else {
         const needsOpenCode = result.message === "needs_opencode";
         set((s) => ({
@@ -406,65 +427,6 @@ export const useGameStore = create<GameStore>((set, get) => ({
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       set({ mutating: false, error: message });
-    }
-  },
-
-  tryExecuteAction: async (actionId) => {
-    const { sessionId, mutating } = get();
-    if (!sessionId || mutating) return;
-    set((s) => ({
-      busy: true,
-      mutating: true,
-      objects: s.objects.map((o) =>
-        o.id === actionId && o.type === "action"
-          ? { ...o, status: "running" as const }
-          : o,
-      ),
-    }));
-    try {
-      const result = await executeActionApi(sessionId, actionId);
-      if (result.success) {
-        set((s) => ({
-          busy: false,
-          mutating: false,
-          score: result.score ?? s.score,
-          pendingCount: result.pendingCount ?? 0,
-          lastCommitHash: result.commitHash ?? null,
-          // The Commit portal is reusable.
-          objects: s.objects.map((o) =>
-            o.id === actionId && o.type === "action"
-              ? { ...o, status: "available" as const }
-              : o,
-          ),
-          error: null,
-        }));
-        await get().refreshChunks();
-      } else {
-        set((s) => ({
-          busy: false,
-          mutating: false,
-          error: result.message,
-          score: result.score ?? s.score,
-          pendingCount: result.pendingCount ?? s.pendingCount,
-          objects: s.objects.map((o) =>
-            o.id === actionId && o.type === "action"
-              ? { ...o, status: "available" as const }
-              : o,
-          ),
-        }));
-      }
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      set((s) => ({
-        busy: false,
-        mutating: false,
-        error: message,
-        objects: s.objects.map((o) =>
-          o.id === actionId && o.type === "action"
-            ? { ...o, status: "available" as const }
-            : o,
-        ),
-      }));
     }
   },
 
