@@ -1,10 +1,9 @@
-mod actions;
+mod coding;
 mod commands;
 mod error;
 mod git;
 mod persistence;
 mod repository;
-mod semantic;
 mod state;
 mod world;
 
@@ -27,14 +26,20 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::open_repository,
+            commands::open_coding_repository,
+            commands::probe_coding_path,
+            commands::bootstrap_coding_repository,
             commands::get_repository_status,
             commands::create_walk,
             commands::load_walk,
             commands::save_walk,
             commands::generate_chunk,
-            commands::collect_object,
             commands::execute_action,
+            commands::apply_proposal,
+            commands::get_proposal_preview,
+            commands::set_coding_paused,
+            commands::retry_generation,
+            commands::repin_coding_head,
             commands::check_git,
             commands::resume_last_session,
             commands::get_openai_key_status,

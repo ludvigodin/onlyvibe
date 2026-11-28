@@ -1,4 +1,4 @@
-use crate::actions;
+use crate::coding;
 use crate::error::AppError;
 use crate::git;
 use crate::persistence::{Database, WalkRow};
@@ -6,7 +6,8 @@ use crate::repository::{self, OpenRepositoryResult};
 use crate::state::{now_rfc3339, AppState};
 use crate::world::{self, WorldObjectDto};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use std::path::Path;
+use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
@@ -15,13 +16,49 @@ pub struct OpenRepositoryArgs {
     pub path: String,
 }
 
+/// Strict coding enrollment. Never initializes a repository and requires a clean named branch.
+/// Opening is not authorization; consent is given when the walk is created. Git runs outside the
+/// database lock.
 #[tauri::command]
-pub fn open_repository(
+pub fn open_coding_repository(
     state: State<'_, AppState>,
     args: OpenRepositoryArgs,
 ) -> Result<OpenRepositoryResult, AppError> {
+    let (info, status) = repository::enroll_coding_repository(&args.path)?;
     let db = state.db.lock();
-    repository::open_repository(&db, &args.path)
+    repository::register_coding_repository(&db, &info, status)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeCodingPathArgs {
+    pub path: String,
+}
+
+/// Classify a chosen folder: ready to enroll, eligible for empty-folder bootstrap, or rejected.
+#[tauri::command]
+pub fn probe_coding_path(args: ProbeCodingPathArgs) -> Result<git::CodingPathProbe, AppError> {
+    repository::probe_coding_path(&args.path)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapCodingRepositoryArgs {
+    pub path: String,
+    pub description: String,
+}
+
+/// Explicit empty-folder bootstrap: write `idea.txt`, `git init` only when needed, initial commit,
+/// then register like `open_coding_repository`. Not silent auto-init on open.
+#[tauri::command]
+pub fn bootstrap_coding_repository(
+    state: State<'_, AppState>,
+    args: BootstrapCodingRepositoryArgs,
+) -> Result<OpenRepositoryResult, AppError> {
+    let (info, status) =
+        repository::bootstrap_coding_repository(&args.path, &args.description)?;
+    let db = state.db.lock();
+    repository::register_coding_repository(&db, &info, status)
 }
 
 #[tauri::command]
@@ -38,6 +75,14 @@ pub fn get_repository_status(
 pub struct CreateWalkArgs {
     pub repository_id: String,
     pub seed: String,
+    /// Consents (all required): send source to the provider, apply edits on collision, and
+    /// create local Git commits.
+    #[serde(default)]
+    pub consent_upload: bool,
+    #[serde(default)]
+    pub consent_apply: bool,
+    #[serde(default)]
+    pub consent_commit: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,6 +99,12 @@ pub struct WalkState {
     pub pending_count: i64,
     pub objects: Vec<WorldObjectDto>,
     pub constants: GameConstants,
+    pub workspace_revision: i64,
+    pub generation_status: Option<String>,
+    pub recovery_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_applied_title: Option<String>,
+    pub coding_paused: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -62,9 +113,9 @@ pub struct GameConstants {
     pub speed: f64,
     pub visibility_radius: f64,
     pub generation_radius: f64,
-    pub collection_radius: f64,
+    pub interaction_radius: f64,
     pub chunk_size: f64,
-    pub text_reward: i64,
+    pub proposal_reward: i64,
     pub commit_reward: i64,
 }
 
@@ -73,32 +124,54 @@ fn constants() -> GameConstants {
         speed: world::PLAYER_SPEED,
         visibility_radius: world::VISIBILITY_RADIUS,
         generation_radius: world::GENERATION_RADIUS,
-        collection_radius: world::COLLECTION_RADIUS,
+        interaction_radius: world::INTERACTION_RADIUS,
         chunk_size: world::CHUNK_SIZE,
-        text_reward: world::TEXT_REWARD,
+        proposal_reward: world::PROPOSAL_REWARD,
         commit_reward: world::COMMIT_REWARD,
     }
 }
 
+/// Start (or coalesce) proposal generation without blocking the spatial query.
+/// Fixture generation is offline and fast so it runs inline; OpenAI runs on a blocking worker
+/// with no database lock held across the network call.
+fn kick_generation(app: &AppHandle, state: &AppState, walk: &WalkRow, x: f64, z: f64) {
+    if coding::provider::fixture_selected() {
+        let _ = coding::generate_if_needed(state, &walk.id, x, z);
+    } else {
+        let handle = app.clone();
+        let walk_id = walk.id.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let st = handle.state::<AppState>();
+            let _ = coding::generate_if_needed(&st, &walk_id, x, z);
+        });
+    }
+}
+
 fn build_walk_state(
+    app: &AppHandle,
     state: &AppState,
     walk: &WalkRow,
 ) -> Result<WalkState, AppError> {
+    // Recover interrupted work first (repo lock, then short DB transactions), then reread.
+    // Keep the walk loadable but visibly blocked if recovery itself fails; never mutate while
+    // recovery is unknown.
+    if let Err(e) = coding::reconcile_on_resume(state, &walk.id) {
+        let db = state.db.lock();
+        let _ = db.set_recovery_status(&walk.id, Some(&format!("Recovery check failed: {e}")));
+    }
+    let walk = {
+        let db = state.db.lock();
+        db.get_walk(&walk.id)?
+            .ok_or_else(|| AppError::NotFound("walk not found".into()))?
+    };
+    kick_generation(app, state, &walk, walk.position_x, walk.position_z);
     let db = state.db.lock();
     let repo = db
         .get_repository(&walk.repository_id)?
         .ok_or_else(|| AppError::NotFound("repository not found".into()))?;
-    let _ = actions::reconcile_pending(&db, &walk.id, &repo.path);
-    let objects = world::ensure_chunks_around(
-        &db,
-        &state.semantic,
-        &walk.id,
-        &walk.seed,
-        walk.position_x,
-        walk.position_z,
-        true,
-    )?;
-    let pending_count = db.pending_collections(&walk.id)?.len() as i64;
+    let objects = world::ensure_for_walk(&db, &walk, walk.position_x, walk.position_z)?;
+    let pending_count = db.pending_coding_applications(&walk.id)?;
+    let last_applied_title = db.last_applied_title(&walk.id)?;
     Ok(WalkState {
         session_id: walk.id.clone(),
         repository_id: walk.repository_id.clone(),
@@ -111,11 +184,17 @@ fn build_walk_state(
         pending_count,
         objects,
         constants: constants(),
+        workspace_revision: walk.workspace_revision,
+        generation_status: walk.generation_status.clone(),
+        recovery_status: walk.recovery_status.clone(),
+        last_applied_title,
+        coding_paused: walk.coding_paused,
     })
 }
 
 #[tauri::command]
 pub fn create_walk(
+    app: AppHandle,
     state: State<'_, AppState>,
     args: CreateWalkArgs,
 ) -> Result<WalkState, AppError> {
@@ -123,28 +202,44 @@ pub fn create_walk(
     if seed.is_empty() {
         return Err(AppError::msg("Seed word or sentence is required"));
     }
-    let now = now_rfc3339();
-    let walk = WalkRow {
-        id: Uuid::new_v4().to_string(),
-        repository_id: args.repository_id,
-        seed,
-        score: 0,
-        distance: 0.0,
-        position_x: 0.0,
-        position_y: 0.0,
-        position_z: 0.0,
-        created_at: now.clone(),
-        updated_at: now,
-    };
+    if !(args.consent_upload && args.consent_apply && args.consent_commit) {
+        return Err(AppError::msg(
+            "Walks require consent to send source to OpenAI, apply edits when you walk into them, and commit locally",
+        ));
+    }
     let repo_path = {
         let db = state.db.lock();
-        let repo = db
-            .get_repository(&walk.repository_id)?
-            .ok_or_else(|| AppError::NotFound("repository not registered".into()))?;
-        db.create_walk(&walk)?;
-        repo.path
+        db.get_repository(&args.repository_id)?
+            .ok_or_else(|| AppError::NotFound("repository not registered".into()))?
+            .path
     };
-    let walk_state = build_walk_state(&state, &walk)?;
+
+    // Strict enrollment against the real checkout (Git IO, no database lock).
+    let info = git::inspect_coding_repository(Path::new(&repo_path))?;
+    if info.root != repo_path {
+        return Err(AppError::InvalidRepository(
+            "repository location changed; reopen it".into(),
+        ));
+    }
+    let walk = WalkRow::new_coding(
+        Uuid::new_v4().to_string(),
+        args.repository_id.clone(),
+        seed,
+        info.branch_ref,
+        info.head,
+        &now_rfc3339(),
+    );
+    {
+        let db = state.db.lock();
+        if db.repo_has_unfinished_coding_work(&args.repository_id)? {
+            return Err(AppError::UnsafeGitState(
+                "another walk has uncommitted or unresolved changes in this checkout".into(),
+            ));
+        }
+        db.create_walk(&walk)?;
+    }
+
+    let walk_state = build_walk_state(&app, &state, &walk)?;
     {
         let db = state.db.lock();
         db.remember_session(&repo_path, &walk.id)?;
@@ -154,6 +249,7 @@ pub fn create_walk(
 
 #[tauri::command]
 pub fn load_walk(
+    app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<WalkState, AppError> {
@@ -162,7 +258,7 @@ pub fn load_walk(
         db.get_walk(&session_id)?
             .ok_or_else(|| AppError::NotFound("walk not found".into()))?
     };
-    let walk_state = build_walk_state(&state, &walk)?;
+    let walk_state = build_walk_state(&app, &state, &walk)?;
     {
         let db = state.db.lock();
         db.remember_session(&walk_state.path, &walk_state.session_id)?;
@@ -178,7 +274,10 @@ pub struct StartupSession {
 }
 
 #[tauri::command]
-pub fn resume_last_session(state: State<'_, AppState>) -> Result<StartupSession, AppError> {
+pub fn resume_last_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<StartupSession, AppError> {
     let (last_path, last_session) = {
         let db = state.db.lock();
         (
@@ -194,9 +293,10 @@ pub fn resume_last_session(state: State<'_, AppState>) -> Result<StartupSession,
         });
     };
 
+    // Resume re-opens the registered checkout; it never auto-inits or re-enrolls.
     let repository = match {
         let db = state.db.lock();
-        repository::open_repository(&db, &path)
+        repository::resume_registered_repository(&db, &path)
     } {
         Ok(repo) => Some(repo),
         Err(_) => {
@@ -226,7 +326,7 @@ pub fn resume_last_session(state: State<'_, AppState>) -> Result<StartupSession,
         });
     };
 
-    match build_walk_state(&state, &walk_row) {
+    match build_walk_state(&app, &state, &walk_row) {
         Ok(walk) => {
             let db = state.db.lock();
             let _ = db.remember_session(&walk.path, &walk.session_id);
@@ -276,40 +376,48 @@ pub struct GenerateChunkArgs {
     pub position: [f64; 3],
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NearbyWorld {
+    pub objects: Vec<WorldObjectDto>,
+    pub pending_count: i64,
+    pub workspace_revision: i64,
+    pub generation_status: Option<String>,
+    pub recovery_status: Option<String>,
+    pub coding_paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_applied_title: Option<String>,
+}
+
 #[tauri::command]
 pub fn generate_chunk(
+    app: AppHandle,
     state: State<'_, AppState>,
     args: GenerateChunkArgs,
-) -> Result<Vec<WorldObjectDto>, AppError> {
+) -> Result<NearbyWorld, AppError> {
+    let walk = {
+        let db = state.db.lock();
+        db.get_walk(&args.session_id)?
+            .ok_or_else(|| AppError::NotFound("walk not found".into()))?
+    };
+    // Return nearby objects immediately and let the worker replenish proposals.
+    kick_generation(&app, &state, &walk, args.position[0], args.position[2]);
     let db = state.db.lock();
     let walk = db
         .get_walk(&args.session_id)?
         .ok_or_else(|| AppError::NotFound("walk not found".into()))?;
-    world::ensure_chunks_around(
-        &db,
-        &state.semantic,
-        &walk.id,
-        &walk.seed,
-        args.position[0],
-        args.position[2],
-        true,
-    )
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CollectObjectArgs {
-    pub session_id: String,
-    pub object_id: String,
-}
-
-#[tauri::command]
-pub fn collect_object(
-    state: State<'_, AppState>,
-    args: CollectObjectArgs,
-) -> Result<crate::persistence::CollectResult, AppError> {
-    let db = state.db.lock();
-    db.collect_object(&args.session_id, &args.object_id, &now_rfc3339())
+    let objects = world::ensure_for_walk(&db, &walk, args.position[0], args.position[2])?;
+    let pending_count = db.pending_coding_applications(&walk.id)?;
+    let last_applied_title = db.last_applied_title(&walk.id)?;
+    Ok(NearbyWorld {
+        objects,
+        pending_count,
+        workspace_revision: walk.workspace_revision,
+        generation_status: walk.generation_status.clone(),
+        recovery_status: walk.recovery_status.clone(),
+        coding_paused: walk.coding_paused,
+        last_applied_title,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -323,21 +431,143 @@ pub struct ExecuteActionArgs {
 pub fn execute_action(
     state: State<'_, AppState>,
     args: ExecuteActionArgs,
-) -> Result<actions::ExecuteActionResult, AppError> {
-    let repo_path = {
+) -> Result<coding::commit::ExecuteActionResult, AppError> {
+    coding::commit::execute_coding_commit(&state, &args.session_id, &args.action_id)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyProposalArgs {
+    pub session_id: String,
+    pub object_id: String,
+}
+
+/// Apply a proposal resolved entirely from backend state (the webview cannot supply a path or
+/// content). Points are awarded only after the verified write. The next `generate_chunk` poll
+/// replenishes proposals for the new revision at the avatar's current position.
+#[tauri::command]
+pub fn apply_proposal(
+    state: State<'_, AppState>,
+    args: ApplyProposalArgs,
+) -> Result<coding::apply::ApplyResult, AppError> {
+    coding::apply::apply_proposal(&state, &args.session_id, &args.object_id)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalPreview {
+    pub proposal_id: String,
+    pub object_id: String,
+    pub title: String,
+    pub summary: String,
+    pub path: String,
+    pub status: String,
+    pub added_lines: i64,
+    pub removed_lines: i64,
+    pub diff: String,
+}
+
+const MAX_PREVIEW_DIFF_BYTES: usize = 32 * 1024;
+
+/// Read-only unified diff for a proposal; never writes anything.
+#[tauri::command]
+pub fn get_proposal_preview(
+    state: State<'_, AppState>,
+    session_id: String,
+    object_id: String,
+) -> Result<ProposalPreview, AppError> {
+    let proposal = {
+        let db = state.db.lock();
+        db.get_proposal_by_object(&object_id)?
+            .ok_or_else(|| AppError::NotFound("proposal not found".into()))?
+    };
+    if proposal.walk_id != session_id {
+        return Err(AppError::msg("proposal does not belong to this walk"));
+    }
+    let before = String::from_utf8_lossy(&proposal.before_bytes).to_string();
+    let after = String::from_utf8_lossy(&proposal.replacement_bytes).to_string();
+    let mut diff = similar::TextDiff::from_lines(&before, &after)
+        .unified_diff()
+        .context_radius(3)
+        .header(&format!("a/{}", proposal.path), &format!("b/{}", proposal.path))
+        .to_string();
+    if diff.len() > MAX_PREVIEW_DIFF_BYTES {
+        let mut cut = MAX_PREVIEW_DIFF_BYTES;
+        while !diff.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        diff.truncate(cut);
+        diff.push_str("\n… (truncated)\n");
+    }
+    Ok(ProposalPreview {
+        proposal_id: proposal.id,
+        object_id: proposal.object_id,
+        title: proposal.title,
+        summary: proposal.summary,
+        path: proposal.path,
+        status: proposal.status,
+        added_lines: proposal.added_lines,
+        removed_lines: proposal.removed_lines,
+        diff,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCodingPausedArgs {
+    pub session_id: String,
+    pub paused: bool,
+}
+
+/// Pause or resume proposal generation for a coding walk.
+#[tauri::command]
+pub fn set_coding_paused(
+    state: State<'_, AppState>,
+    args: SetCodingPausedArgs,
+) -> Result<(), AppError> {
+    let db = state.db.lock();
+    db.set_coding_paused(&args.session_id, args.paused)?;
+    db.set_generation_status(
+        &args.session_id,
+        if args.paused { Some("paused") } else { None },
+    )?;
+    Ok(())
+}
+
+/// Explicitly retry failed generation jobs for the current revision.
+#[tauri::command]
+pub fn retry_generation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), AppError> {
+    let walk = {
         let db = state.db.lock();
         let walk = db
-            .get_walk(&args.session_id)?
+            .get_walk(&session_id)?
             .ok_or_else(|| AppError::NotFound("walk not found".into()))?;
-        let repo = db
-            .get_repository(&walk.repository_id)?
-            .ok_or_else(|| AppError::NotFound("repository not found".into()))?;
-        repo.path
+        db.reset_failed_generation_jobs(&walk.id, walk.workspace_revision)?;
+        walk
     };
-    state.with_repo_lock(&repo_path, || {
+    kick_generation(&app, &state, &walk, walk.position_x, walk.position_z);
+    Ok(())
+}
+
+/// Soft-continue after HEAD moved outside Walkvibe (idle + clean tree only). Repins the walk
+/// and kicks generation for the new snapshot.
+#[tauri::command]
+pub fn repin_coding_head(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<WalkState, AppError> {
+    coding::repin_to_current_head(&state, &session_id)?;
+    let walk = {
         let db = state.db.lock();
-        actions::execute_action(&db, &args.session_id, &args.action_id)
-    })
+        db.get_walk(&session_id)?
+            .ok_or_else(|| AppError::NotFound("walk not found".into()))?
+    };
+    build_walk_state(&app, &state, &walk)
 }
 
 #[tauri::command]
@@ -349,8 +579,7 @@ pub fn check_git() -> Result<String, AppError> {
 pub fn get_openai_key_status(
     state: State<'_, AppState>,
 ) -> Result<crate::persistence::OpenAiKeyStatus, AppError> {
-    let db = state.db.lock();
-    db.openai_key_status()
+    Ok(state.openai_key_status())
 }
 
 #[derive(Debug, Deserialize)]
@@ -371,16 +600,12 @@ pub fn set_openai_key(
     if key.len() < 16 {
         return Err(AppError::msg("That does not look like a valid OpenAI API key"));
     }
-    let db = state.db.lock();
-    db.set_setting(Database::SETTING_OPENAI_API_KEY, key)?;
-    db.openai_key_status()
+    state.set_openai_key(key)
 }
 
 #[tauri::command]
 pub fn clear_openai_key(
     state: State<'_, AppState>,
 ) -> Result<crate::persistence::OpenAiKeyStatus, AppError> {
-    let db = state.db.lock();
-    db.delete_setting(Database::SETTING_OPENAI_API_KEY)?;
-    db.openai_key_status()
+    state.clear_openai_key()
 }

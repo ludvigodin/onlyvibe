@@ -1,0 +1,1006 @@
+//! Coding-mode persistence: proposals, application journal, commit batches, generation jobs.
+//!
+//! Every multi-row transition here runs in one SQLite transaction with state predicates so it is
+//! safe to repeat (idempotent) and awards points at most once.
+
+use super::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+const PROPOSAL_COLUMNS: &str = "id, object_id, walk_id, base_revision, base_head, title, summary, path, before_hash, after_hash, \
+     before_bytes, replacement_bytes, added_lines, removed_lines, model, context_digest, status, created_at, updated_at";
+
+fn proposal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeProposalRow> {
+    Ok(CodeProposalRow {
+        id: row.get(0)?,
+        object_id: row.get(1)?,
+        walk_id: row.get(2)?,
+        base_revision: row.get(3)?,
+        base_head: row.get(4)?,
+        title: row.get(5)?,
+        summary: row.get(6)?,
+        path: row.get(7)?,
+        before_hash: row.get(8)?,
+        after_hash: row.get(9)?,
+        before_bytes: row.get(10)?,
+        replacement_bytes: row.get(11)?,
+        added_lines: row.get(12)?,
+        removed_lines: row.get(13)?,
+        model: row.get(14)?,
+        context_digest: row.get(15)?,
+        status: row.get(16)?,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
+    })
+}
+
+const APPLICATION_COLUMNS: &str = "id, proposal_id, walk_id, object_id, target_path, before_bytes, after_bytes, before_hash, after_hash, \
+     base_revision, state, points, batch_id, created_at, updated_at";
+
+fn application_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeApplicationRow> {
+    Ok(CodeApplicationRow {
+        id: row.get(0)?,
+        proposal_id: row.get(1)?,
+        walk_id: row.get(2)?,
+        object_id: row.get(3)?,
+        target_path: row.get(4)?,
+        before_bytes: row.get(5)?,
+        after_bytes: row.get(6)?,
+        before_hash: row.get(7)?,
+        after_hash: row.get(8)?,
+        base_revision: row.get(9)?,
+        state: row.get(10)?,
+        points: row.get(11)?,
+        batch_id: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
+    })
+}
+
+const BATCH_COLUMNS: &str = "id, walk_id, repository_id, expected_parent, expected_ref, expected_paths_json, expected_hashes_json, \
+     state, commit_hash, error_message, points_awarded, action_id, created_at, updated_at";
+
+fn batch_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeCommitBatchRow> {
+    let paths_json: String = row.get(5)?;
+    let hashes_json: String = row.get(6)?;
+    let bad = |e: serde_json::Error| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    };
+    Ok(CodeCommitBatchRow {
+        id: row.get(0)?,
+        walk_id: row.get(1)?,
+        repository_id: row.get(2)?,
+        expected_parent: row.get(3)?,
+        expected_ref: row.get(4)?,
+        expected_paths: serde_json::from_str(&paths_json).map_err(bad)?,
+        expected_hashes: serde_json::from_str(&hashes_json).map_err(bad)?,
+        state: row.get(7)?,
+        commit_hash: row.get(8)?,
+        error_message: row.get(9)?,
+        points_awarded: row.get(10)?,
+        action_id: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+fn tx_score_and_pending(
+    tx: &rusqlite::Transaction<'_>,
+    walk_id: &str,
+) -> AppResult<(i64, i64, i64)> {
+    let (score, revision): (i64, i64) = tx.query_row(
+        "SELECT score, COALESCE(workspace_revision, 0) FROM walks WHERE id=?1",
+        params![walk_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let pending: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM code_applications WHERE walk_id=?1 AND state='applied'",
+        params![walk_id],
+        |r| r.get(0),
+    )?;
+    Ok((score, pending, revision))
+}
+
+/// Mark every still-ready proposal for the walk stale (conservative invalidation after any change).
+fn stale_ready_proposals(
+    tx: &rusqlite::Transaction<'_>,
+    walk_id: &str,
+    now: &str,
+) -> AppResult<()> {
+    tx.execute(
+        "UPDATE world_objects SET status='stale'
+         WHERE id IN (SELECT object_id FROM code_proposals WHERE walk_id=?1 AND status='ready')",
+        params![walk_id],
+    )?;
+    tx.execute(
+        "UPDATE code_proposals SET status='stale', updated_at=?2 WHERE walk_id=?1 AND status='ready'",
+        params![walk_id, now],
+    )?;
+    Ok(())
+}
+
+impl Database {
+    // ---------------------------------------------------------------- walk coding flags
+
+    pub fn set_generation_status(&self, walk_id: &str, status: Option<&str>) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE walks SET generation_status=?1 WHERE id=?2",
+            params![status, walk_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_recovery_status(&self, walk_id: &str, status: Option<&str>) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE walks SET recovery_status=?1 WHERE id=?2",
+            params![status, walk_id],
+        )?;
+        Ok(())
+    }
+
+    /// Soft-continue after an outside HEAD move: pin the new head, bump revision, stale ready
+    /// proposals, clear a clean-tree ledger (applied apps / abandoned frozen batches), and clear
+    /// recovery/generation status. Caller must have verified the checkout is clean on the pinned
+    /// branch with no ambiguous journals.
+    pub fn repin_walk_head(&self, walk_id: &str, new_head: &str, now: &str) -> AppResult<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        // Tree matches the new HEAD: drop Walkvibe's pending ledger without awarding a commit.
+        let open: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, state FROM code_commit_batches
+                 WHERE walk_id=?1 AND state IN ('frozen','committing','blocked')",
+            )?;
+            let rows = stmt.query_map(params![walk_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        for (id, state) in &open {
+            if state == "committing" {
+                return Err(AppError::UnsafeGitState(
+                    "a Walkvibe commit is still in progress; wait or recover before continuing"
+                        .into(),
+                ));
+            }
+            tx.execute(
+                "UPDATE code_commit_batches SET state='abandoned', error_message=?2, updated_at=?3
+                 WHERE id=?1 AND state != 'committed'",
+                params![
+                    id,
+                    "HEAD moved outside Walkvibe while the tree was clean",
+                    now
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE code_applications SET state='resolved', updated_at=?2
+             WHERE walk_id=?1 AND state='applied'",
+            params![walk_id, now],
+        )?;
+        tx.execute(
+            "UPDATE walks SET expected_head=?1,
+                    workspace_revision = COALESCE(workspace_revision, 0) + 1,
+                    recovery_status=NULL, generation_status=NULL, updated_at=?2
+             WHERE id=?3",
+            params![new_head, now, walk_id],
+        )?;
+        stale_ready_proposals(&tx, walk_id, now)?;
+        let revision: i64 = tx.query_row(
+            "SELECT COALESCE(workspace_revision, 0) FROM walks WHERE id=?1",
+            params![walk_id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(revision)
+    }
+
+    pub fn set_coding_paused(&self, walk_id: &str, paused: bool) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE walks SET coding_paused=?1 WHERE id=?2",
+            params![paused as i64, walk_id],
+        )?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- pending counts
+
+    /// Applied-but-uncommitted source changes (frozen-in-batch members included).
+    pub fn pending_coding_applications(&self, walk_id: &str) -> AppResult<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM code_applications WHERE walk_id=?1 AND state='applied'",
+            params![walk_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// True when any coding walk on this repository has unresolved source changes or journals.
+    pub fn repo_has_unfinished_coding_work(&self, repository_id: &str) -> AppResult<bool> {
+        let apps: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM code_applications a JOIN walks w ON w.id = a.walk_id
+             WHERE w.repository_id=?1 AND a.state IN ('prepared','applied','blocked')",
+            params![repository_id],
+            |r| r.get(0),
+        )?;
+        let batches: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM code_commit_batches
+             WHERE repository_id=?1 AND state IN ('frozen','committing','blocked')",
+            params![repository_id],
+            |r| r.get(0),
+        )?;
+        Ok(apps + batches > 0)
+    }
+
+    // ---------------------------------------------------------------- proposals
+
+    pub fn get_proposal(&self, id: &str) -> AppResult<Option<CodeProposalRow>> {
+        let sql = format!("SELECT {PROPOSAL_COLUMNS} FROM code_proposals WHERE id=?1");
+        self.conn
+            .query_row(&sql, params![id], proposal_from_row)
+            .optional()
+            .map_err(AppError::from)
+    }
+
+    /// Look up by world object id, falling back to proposal id.
+    pub fn get_proposal_by_object(&self, object_id: &str) -> AppResult<Option<CodeProposalRow>> {
+        let sql = format!(
+            "SELECT {PROPOSAL_COLUMNS} FROM code_proposals WHERE object_id=?1 OR id=?1 LIMIT 1"
+        );
+        self.conn
+            .query_row(&sql, params![object_id], proposal_from_row)
+            .optional()
+            .map_err(AppError::from)
+    }
+
+    pub fn ready_proposal_count(&self, walk_id: &str, revision: i64) -> AppResult<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM code_proposals WHERE walk_id=?1 AND status='ready' AND base_revision=?2",
+            params![walk_id, revision],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn ready_proposal_titles(&self, walk_id: &str) -> AppResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT title FROM code_proposals WHERE walk_id=?1 AND status='ready' ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map(params![walk_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Preview metadata for proposals still visible in the world (never exposes the payload).
+    pub fn proposal_meta_for_walk(&self, walk_id: &str) -> AppResult<HashMap<String, ProposalMeta>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT object_id, id, summary, path, added_lines, removed_lines FROM code_proposals
+             WHERE walk_id=?1 AND status IN ('ready','applying','failed')",
+        )?;
+        let rows = stmt.query_map(params![walk_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                ProposalMeta {
+                    proposal_id: r.get(1)?,
+                    summary: r.get(2)?,
+                    path: r.get(3)?,
+                    added_lines: r.get(4)?,
+                    removed_lines: r.get(5)?,
+                },
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    /// Insert a validated ready proposal and its world object in one transaction.
+    /// Returns `Ok(false)` (nothing written) when the revision moved on, the same edit is already
+    /// ready, or the position/text collides.
+    pub fn insert_ready_proposal(
+        &self,
+        proposal: &CodeProposalRow,
+        object: &ObjectRow,
+    ) -> AppResult<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let revision: i64 = tx
+            .query_row(
+                "SELECT COALESCE(workspace_revision, 0) FROM walks WHERE id=?1",
+                params![proposal.walk_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| AppError::NotFound("walk not found".into()))?;
+        if revision != proposal.base_revision {
+            return Ok(false);
+        }
+        let duplicate: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM code_proposals
+             WHERE walk_id=?1 AND path=?2 AND after_hash=?3 AND status IN ('ready','applying')",
+            params![proposal.walk_id, proposal.path, proposal.after_hash],
+            |r| r.get(0),
+        )?;
+        if duplicate > 0 {
+            return Ok(false);
+        }
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO world_objects
+             (id, walk_id, chunk_id, object_type, text, points, position_x, position_y, position_z, related_to, icon, command, status, collected)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0)",
+            params![
+                object.id,
+                object.walk_id,
+                object.chunk_id,
+                object.object_type,
+                object.text,
+                object.points,
+                object.position_x,
+                object.position_y,
+                object.position_z,
+                object.related_to,
+                object.icon,
+                object.command,
+                object.status,
+            ],
+        )?;
+        if inserted == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO code_proposals
+             (id, object_id, walk_id, base_revision, base_head, title, summary, path, before_hash, after_hash,
+              before_bytes, replacement_bytes, added_lines, removed_lines, model, context_digest, status, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+            params![
+                proposal.id,
+                proposal.object_id,
+                proposal.walk_id,
+                proposal.base_revision,
+                proposal.base_head,
+                proposal.title,
+                proposal.summary,
+                proposal.path,
+                proposal.before_hash,
+                proposal.after_hash,
+                proposal.before_bytes,
+                proposal.replacement_bytes,
+                proposal.added_lines,
+                proposal.removed_lines,
+                proposal.model,
+                proposal.context_digest,
+                proposal.status,
+                proposal.created_at,
+                proposal.updated_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Mark one proposal (and its object) stale or failed. Only non-terminal proposals change.
+    pub fn mark_proposal(&self, proposal_id: &str, status: &str, now: &str) -> AppResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE world_objects SET status=?1
+             WHERE id=(SELECT object_id FROM code_proposals WHERE id=?2 AND status IN ('ready','applying'))",
+            params![status, proposal_id],
+        )?;
+        tx.execute(
+            "UPDATE code_proposals SET status=?1, updated_at=?2 WHERE id=?3 AND status IN ('ready','applying')",
+            params![status, now, proposal_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- application journal
+
+    fn applications_where(
+        &self,
+        walk_id: &str,
+        predicate: &str,
+    ) -> AppResult<Vec<CodeApplicationRow>> {
+        let sql = format!(
+            "SELECT {APPLICATION_COLUMNS} FROM code_applications
+             WHERE walk_id=?1 AND {predicate} ORDER BY created_at ASC, rowid ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![walk_id], application_from_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Applied, not yet committed (includes members of an open batch), oldest first.
+    pub fn applied_uncommitted_applications(
+        &self,
+        walk_id: &str,
+    ) -> AppResult<Vec<CodeApplicationRow>> {
+        self.applications_where(walk_id, "state='applied'")
+    }
+
+    /// Journals that need recovery: prepared (crash window) or blocked (retryable by re-check).
+    pub fn unfinished_applications(&self, walk_id: &str) -> AppResult<Vec<CodeApplicationRow>> {
+        self.applications_where(walk_id, "state IN ('prepared','blocked')")
+    }
+
+    /// Expected final content hash per path from all applied-uncommitted applications.
+    pub fn applied_ledger(&self, walk_id: &str) -> AppResult<BTreeMap<String, String>> {
+        let mut ledger = BTreeMap::new();
+        for app in self.applied_uncommitted_applications(walk_id)? {
+            ledger.insert(app.target_path, app.after_hash);
+        }
+        Ok(ledger)
+    }
+
+    pub fn last_applied_title(&self, walk_id: &str) -> AppResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT p.title FROM code_applications a JOIN code_proposals p ON p.id = a.proposal_id
+                 WHERE a.walk_id=?1 AND a.state IN ('applied','committed')
+                 ORDER BY a.updated_at DESC, a.rowid DESC LIMIT 1",
+                params![walk_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(AppError::from)
+    }
+
+    /// Journal a `prepared` application and mark proposal/object `applying` in one transaction.
+    /// Must be committed BEFORE any file IO.
+    pub fn prepare_application(
+        &self,
+        walk_id: &str,
+        proposal_id: &str,
+        now: &str,
+    ) -> AppResult<CodeApplicationRow> {
+        let tx = self.conn.unchecked_transaction()?;
+        let sql = format!("SELECT {PROPOSAL_COLUMNS} FROM code_proposals WHERE id=?1");
+        let proposal = tx
+            .query_row(&sql, params![proposal_id], proposal_from_row)
+            .optional()?
+            .ok_or_else(|| AppError::NotFound("proposal not found".into()))?;
+        if proposal.walk_id != walk_id {
+            return Err(AppError::msg("proposal does not belong to this walk"));
+        }
+        if proposal.status != "ready" {
+            return Err(AppError::msg(format!(
+                "proposal is {} and cannot be applied",
+                proposal.status
+            )));
+        }
+        let revision: i64 = tx.query_row(
+            "SELECT COALESCE(workspace_revision, 0) FROM walks WHERE id=?1",
+            params![walk_id],
+            |r| r.get(0),
+        )?;
+        if proposal.base_revision != revision {
+            return Err(AppError::msg("proposal is stale for the current workspace revision"));
+        }
+        let open: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM code_applications WHERE walk_id=?1 AND state IN ('prepared','blocked')",
+            params![walk_id],
+            |r| r.get(0),
+        )?;
+        if open > 0 {
+            return Err(AppError::msg("another application needs recovery first"));
+        }
+        let app = CodeApplicationRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            proposal_id: proposal.id.clone(),
+            walk_id: walk_id.to_string(),
+            object_id: proposal.object_id.clone(),
+            target_path: proposal.path.clone(),
+            before_bytes: proposal.before_bytes.clone(),
+            after_bytes: proposal.replacement_bytes.clone(),
+            before_hash: proposal.before_hash.clone(),
+            after_hash: proposal.after_hash.clone(),
+            base_revision: proposal.base_revision,
+            state: "prepared".into(),
+            points: 0,
+            batch_id: None,
+            created_at: now.to_string(),
+            updated_at: now.to_string(),
+        };
+        tx.execute(
+            "INSERT INTO code_applications
+             (id, proposal_id, walk_id, object_id, target_path, before_bytes, after_bytes, before_hash, after_hash,
+              base_revision, state, points, batch_id, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            params![
+                app.id,
+                app.proposal_id,
+                app.walk_id,
+                app.object_id,
+                app.target_path,
+                app.before_bytes,
+                app.after_bytes,
+                app.before_hash,
+                app.after_hash,
+                app.base_revision,
+                app.state,
+                app.points,
+                app.batch_id,
+                app.created_at,
+                app.updated_at,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE code_proposals SET status='applying', updated_at=?2 WHERE id=?1",
+            params![proposal.id, now],
+        )?;
+        tx.execute(
+            "UPDATE world_objects SET status='applying' WHERE id=?1",
+            params![proposal.object_id],
+        )?;
+        tx.commit()?;
+        Ok(app)
+    }
+
+    /// The write provably did not happen: drop the journal and make the proposal ready again.
+    pub fn abort_prepared_application(&self, application_id: &str, now: &str) -> AppResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let sql = format!("SELECT {APPLICATION_COLUMNS} FROM code_applications WHERE id=?1");
+        let Some(app) = tx
+            .query_row(&sql, params![application_id], application_from_row)
+            .optional()?
+        else {
+            return Ok(());
+        };
+        if app.state != "prepared" && app.state != "blocked" {
+            return Ok(());
+        }
+        let revision: i64 = tx.query_row(
+            "SELECT COALESCE(workspace_revision, 0) FROM walks WHERE id=?1",
+            params![app.walk_id],
+            |r| r.get(0),
+        )?;
+        let status = if revision == app.base_revision {
+            "ready"
+        } else {
+            "stale"
+        };
+        tx.execute(
+            "DELETE FROM code_applications WHERE id=?1",
+            params![application_id],
+        )?;
+        tx.execute(
+            "UPDATE code_proposals SET status=?1, updated_at=?2 WHERE id=?3",
+            params![status, now, app.proposal_id],
+        )?;
+        tx.execute(
+            "UPDATE world_objects SET status=?1 WHERE id=?2",
+            params![status, app.object_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Ambiguous state: keep the journal (and recovery bytes) and surface guidance.
+    pub fn block_application(
+        &self,
+        application_id: &str,
+        reason: &str,
+        now: &str,
+    ) -> AppResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE code_applications SET state='blocked', updated_at=?2
+             WHERE id=?1 AND state IN ('prepared','blocked')",
+            params![application_id, now],
+        )?;
+        tx.execute(
+            "UPDATE walks SET recovery_status=?1
+             WHERE id=(SELECT walk_id FROM code_applications WHERE id=?2)",
+            params![reason, application_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Verified write: award points once, collect the object, bump the revision, stale the rest.
+    pub fn finalize_application(
+        &self,
+        application_id: &str,
+        points: i64,
+        now: &str,
+    ) -> AppResult<ApplyFinalized> {
+        let tx = self.conn.unchecked_transaction()?;
+        let sql = format!("SELECT {APPLICATION_COLUMNS} FROM code_applications WHERE id=?1");
+        let app = tx
+            .query_row(&sql, params![application_id], application_from_row)
+            .optional()?
+            .ok_or_else(|| AppError::NotFound("application not found".into()))?;
+        match app.state.as_str() {
+            "applied" | "committed" | "resolved" => {
+                let (score, pending, revision) = tx_score_and_pending(&tx, &app.walk_id)?;
+                return Ok(ApplyFinalized {
+                    points_awarded: 0,
+                    score,
+                    pending_count: pending,
+                    workspace_revision: revision,
+                    already_applied: true,
+                });
+            }
+            "prepared" | "blocked" => {}
+            other => {
+                return Err(AppError::msg(format!(
+                    "application in state {other} cannot be finalized"
+                )))
+            }
+        }
+        let updated = tx.execute(
+            "UPDATE code_applications SET state='applied', points=?2, updated_at=?3
+             WHERE id=?1 AND state IN ('prepared','blocked')",
+            params![application_id, points, now],
+        )?;
+        if updated == 1 {
+            tx.execute(
+                "UPDATE walks SET score = score + ?1, workspace_revision = COALESCE(workspace_revision, 0) + 1,
+                        recovery_status = NULL, updated_at=?2 WHERE id=?3",
+                params![points, now, app.walk_id],
+            )?;
+            tx.execute(
+                "UPDATE world_objects SET collected=1, status='applied' WHERE id=?1",
+                params![app.object_id],
+            )?;
+            tx.execute(
+                "UPDATE code_proposals SET status='applied', updated_at=?2 WHERE id=?1",
+                params![app.proposal_id, now],
+            )?;
+            stale_ready_proposals(&tx, &app.walk_id, now)?;
+        }
+        let (score, pending, revision) = tx_score_and_pending(&tx, &app.walk_id)?;
+        tx.commit()?;
+        Ok(ApplyFinalized {
+            points_awarded: if updated == 1 { points } else { 0 },
+            score,
+            pending_count: pending,
+            workspace_revision: revision,
+            already_applied: updated == 0,
+        })
+    }
+
+    // ---------------------------------------------------------------- commit batches
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn get_commit_batch(&self, id: &str) -> AppResult<Option<CodeCommitBatchRow>> {
+        let sql = format!("SELECT {BATCH_COLUMNS} FROM code_commit_batches WHERE id=?1");
+        self.conn
+            .query_row(&sql, params![id], batch_from_row)
+            .optional()
+            .map_err(AppError::from)
+    }
+
+    /// Batches that were frozen but not yet finalized (retryable or needing reconciliation).
+    pub fn open_commit_batches(&self, walk_id: &str) -> AppResult<Vec<CodeCommitBatchRow>> {
+        let sql = format!(
+            "SELECT {BATCH_COLUMNS} FROM code_commit_batches
+             WHERE walk_id=?1 AND state IN ('frozen','committing','blocked')
+             ORDER BY created_at ASC, rowid ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![walk_id], batch_from_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Freeze all unbatched applied applications into one stable batch. Only paths in
+    /// `dirty_paths` (actually modified relative to HEAD) are expected in the commit; paths whose
+    /// edits cancelled out stay in the ledger but are not committed.
+    /// Fails if nothing is freezable or no path is dirty.
+    pub fn freeze_commit_batch(
+        &self,
+        walk_id: &str,
+        repository_id: &str,
+        expected_parent: &str,
+        expected_ref: &str,
+        action_id: &str,
+        dirty_paths: &HashSet<String>,
+        now: &str,
+    ) -> AppResult<CodeCommitBatchRow> {
+        let tx = self.conn.unchecked_transaction()?;
+        let open: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM code_commit_batches WHERE walk_id=?1 AND state IN ('frozen','committing','blocked')",
+            params![walk_id],
+            |r| r.get(0),
+        )?;
+        if open > 0 {
+            return Err(AppError::msg("a commit batch is already open"));
+        }
+        let sql = format!(
+            "SELECT {APPLICATION_COLUMNS} FROM code_applications
+             WHERE walk_id=?1 AND state='applied' AND batch_id IS NULL ORDER BY created_at ASC, rowid ASC"
+        );
+        let apps: Vec<CodeApplicationRow> = {
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(params![walk_id], application_from_row)?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        if apps.is_empty() {
+            return Err(AppError::ActionFailed("no applied changes to commit".into()));
+        }
+        let mut final_hashes: BTreeMap<String, String> = BTreeMap::new();
+        for app in &apps {
+            final_hashes.insert(app.target_path.clone(), app.after_hash.clone());
+        }
+        final_hashes.retain(|path, _| dirty_paths.contains(path));
+        if final_hashes.is_empty() {
+            return Err(AppError::ActionFailed(
+                "applied edits cancelled out; nothing to commit".into(),
+            ));
+        }
+        let paths: Vec<String> = final_hashes.keys().cloned().collect();
+        let batch = CodeCommitBatchRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            walk_id: walk_id.to_string(),
+            repository_id: repository_id.to_string(),
+            expected_parent: expected_parent.to_string(),
+            expected_ref: expected_ref.to_string(),
+            expected_paths: paths,
+            expected_hashes: final_hashes,
+            state: "frozen".into(),
+            commit_hash: None,
+            error_message: None,
+            points_awarded: 0,
+            action_id: Some(action_id.to_string()),
+            created_at: now.to_string(),
+            updated_at: now.to_string(),
+        };
+        tx.execute(
+            "INSERT INTO code_commit_batches
+             (id, walk_id, repository_id, expected_parent, expected_ref, expected_paths_json, expected_hashes_json,
+              state, commit_hash, error_message, points_awarded, action_id, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL,0,?9,?10,?11)",
+            params![
+                batch.id,
+                batch.walk_id,
+                batch.repository_id,
+                batch.expected_parent,
+                batch.expected_ref,
+                serde_json::to_string(&batch.expected_paths)?,
+                serde_json::to_string(&batch.expected_hashes)?,
+                batch.state,
+                batch.action_id,
+                batch.created_at,
+                batch.updated_at,
+            ],
+        )?;
+        for app in &apps {
+            tx.execute(
+                "INSERT INTO code_commit_members (batch_id, application_id) VALUES (?1, ?2)",
+                params![batch.id, app.id],
+            )?;
+            tx.execute(
+                "UPDATE code_applications SET batch_id=?1, updated_at=?3 WHERE id=?2",
+                params![batch.id, app.id, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(batch)
+    }
+
+    /// Edits cancelled out to a clean tree: resolve the ledger without a commit or bonus.
+    pub fn resolve_net_zero_applications(&self, walk_id: &str, now: &str) -> AppResult<usize> {
+        Ok(self.conn.execute(
+            "UPDATE code_applications SET state='resolved', updated_at=?2
+             WHERE walk_id=?1 AND state='applied' AND batch_id IS NULL",
+            params![walk_id, now],
+        )?)
+    }
+
+    pub fn set_commit_batch_state(
+        &self,
+        batch_id: &str,
+        state: &str,
+        error: Option<&str>,
+        now: &str,
+    ) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE code_commit_batches SET state=?1, error_message=?2, updated_at=?3
+             WHERE id=?4 AND state != 'committed'",
+            params![state, error, now, batch_id],
+        )?;
+        Ok(())
+    }
+
+    /// Verified commit: mark members committed, award the bonus once, advance HEAD/revision and
+    /// reset the reusable Commit portal to `available`.
+    pub fn finalize_commit_batch(
+        &self,
+        batch_id: &str,
+        commit_hash: &str,
+        points: i64,
+        now: &str,
+    ) -> AppResult<CommitFinalized> {
+        let tx = self.conn.unchecked_transaction()?;
+        let sql = format!("SELECT {BATCH_COLUMNS} FROM code_commit_batches WHERE id=?1");
+        let batch = tx
+            .query_row(&sql, params![batch_id], batch_from_row)
+            .optional()?
+            .ok_or_else(|| AppError::NotFound("commit batch not found".into()))?;
+        if batch.state == "committed" {
+            let (score, pending, revision) = tx_score_and_pending(&tx, &batch.walk_id)?;
+            return Ok(CommitFinalized {
+                points_awarded: 0,
+                score,
+                pending_count: pending,
+                workspace_revision: revision,
+                already_committed: true,
+            });
+        }
+        tx.execute(
+            "UPDATE code_commit_batches SET state='committed', commit_hash=?2, points_awarded=?3,
+                    error_message=NULL, updated_at=?4 WHERE id=?1",
+            params![batch_id, commit_hash, points, now],
+        )?;
+        tx.execute(
+            "UPDATE code_applications SET state='committed', updated_at=?2
+             WHERE id IN (SELECT application_id FROM code_commit_members WHERE batch_id=?1)
+               AND state='applied'",
+            params![batch_id, now],
+        )?;
+        tx.execute(
+            "UPDATE walks SET score = score + ?1, workspace_revision = COALESCE(workspace_revision, 0) + 1,
+                    expected_head=?2, recovery_status=NULL, updated_at=?3 WHERE id=?4",
+            params![points, commit_hash, now, batch.walk_id],
+        )?;
+        stale_ready_proposals(&tx, &batch.walk_id, now)?;
+        if let Some(action_id) = &batch.action_id {
+            tx.execute(
+                "UPDATE world_objects SET status='available', collected=0 WHERE id=?1",
+                params![action_id],
+            )?;
+        }
+        let (score, pending, revision) = tx_score_and_pending(&tx, &batch.walk_id)?;
+        tx.commit()?;
+        Ok(CommitFinalized {
+            points_awarded: points,
+            score,
+            pending_count: pending,
+            workspace_revision: revision,
+            already_committed: false,
+        })
+    }
+
+    /// Reset a reusable action portal to `available`.
+    pub fn reset_action_available(&self, action_id: &str) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE world_objects SET status='available', collected=0 WHERE id=?1",
+            params![action_id],
+        )?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- generation jobs
+
+    /// Claim a generation job for `(walk, revision, chunk)`. `None` means do not generate now
+    /// (already running/done, cooling down, or out of attempts).
+    pub fn claim_generation_job(
+        &self,
+        walk_id: &str,
+        revision: i64,
+        chunk_x: i32,
+        chunk_z: i32,
+        now: &str,
+        max_attempts: i64,
+        stale_running_after_secs: i64,
+        reclaim_done: bool,
+    ) -> AppResult<Option<String>> {
+        let tx = self.conn.unchecked_transaction()?;
+        if !reclaim_done {
+            // At most one successful generation per revision unless the map is empty again.
+            let done: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM generation_jobs WHERE walk_id=?1 AND workspace_revision=?2 AND state='done'",
+                params![walk_id, revision],
+                |r| r.get(0),
+            )?;
+            if done > 0 {
+                return Ok(None);
+            }
+        }
+        let existing: Option<GenerationJobRow> = tx
+            .query_row(
+                "SELECT id, walk_id, workspace_revision, chunk_x, chunk_z, attempts, state, error_message, retry_after, created_at, updated_at
+                 FROM generation_jobs WHERE walk_id=?1 AND workspace_revision=?2 AND chunk_x=?3 AND chunk_z=?4",
+                params![walk_id, revision, chunk_x, chunk_z],
+                |r| {
+                    Ok(GenerationJobRow {
+                        id: r.get(0)?,
+                        walk_id: r.get(1)?,
+                        workspace_revision: r.get(2)?,
+                        chunk_x: r.get(3)?,
+                        chunk_z: r.get(4)?,
+                        attempts: r.get(5)?,
+                        state: r.get(6)?,
+                        error_message: r.get(7)?,
+                        retry_after: r.get(8)?,
+                        created_at: r.get(9)?,
+                        updated_at: r.get(10)?,
+                    })
+                },
+            )
+            .optional()?;
+        let now_dt = chrono::DateTime::parse_from_rfc3339(now)
+            .map_err(|e| AppError::msg(e.to_string()))?;
+        let id = match existing {
+            None => {
+                let id = uuid::Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO generation_jobs
+                     (id, walk_id, workspace_revision, chunk_x, chunk_z, attempts, state, error_message, retry_after, created_at, updated_at)
+                     VALUES (?1,?2,?3,?4,?5,1,'running',NULL,NULL,?6,?6)",
+                    params![id, walk_id, revision, chunk_x, chunk_z, now],
+                )?;
+                id
+            }
+            Some(job) => {
+                let claimable = match job.state.as_str() {
+                    "done" => reclaim_done && job.attempts < max_attempts,
+                    "running" => chrono::DateTime::parse_from_rfc3339(&job.updated_at)
+                        .map(|t| (now_dt - t).num_seconds() >= stale_running_after_secs)
+                        .unwrap_or(true),
+                    _ => {
+                        job.attempts < max_attempts
+                            && job
+                                .retry_after
+                                .as_deref()
+                                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                                .map(|t| now_dt >= t)
+                                .unwrap_or(true)
+                    }
+                };
+                if !claimable {
+                    return Ok(None);
+                }
+                tx.execute(
+                    "UPDATE generation_jobs SET state='running', attempts=attempts+1, updated_at=?2 WHERE id=?1",
+                    params![job.id, now],
+                )?;
+                job.id
+            }
+        };
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    pub fn finish_generation_job(
+        &self,
+        job_id: &str,
+        state: &str,
+        error: Option<&str>,
+        retry_after: Option<&str>,
+        now: &str,
+    ) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE generation_jobs SET state=?1, error_message=?2, retry_after=?3, updated_at=?4 WHERE id=?5",
+            params![state, error, retry_after, now, job_id],
+        )?;
+        Ok(())
+    }
+
+    /// Explicit retry: allow failed jobs for this walk/revision to run again.
+    pub fn reset_failed_generation_jobs(&self, walk_id: &str, revision: i64) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE generation_jobs SET attempts=0, retry_after=NULL
+             WHERE walk_id=?1 AND workspace_revision=?2 AND state='failed'",
+            params![walk_id, revision],
+        )?;
+        Ok(())
+    }
+}

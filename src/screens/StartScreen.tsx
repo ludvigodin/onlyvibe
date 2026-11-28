@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   checkGit,
   clearOpenAiKey,
@@ -9,36 +9,56 @@ import {
 } from "../services/tauri";
 import { useGameStore } from "../stores/gameStore";
 
+type FlowStep = "welcome" | "bootstrap" | "project" | "connect" | "permissions" | "intention";
+
+function folderName(path: string): string {
+  const parts = path.replace(/[/\\]+$/, "").split(/[/\\]/);
+  return parts[parts.length - 1] || path;
+}
+
+/** Progress dots for the enrolled path (bootstrap is a side step before project). */
+const STEPS: FlowStep[] = ["welcome", "project", "connect", "permissions", "intention"];
+
 export function StartScreen() {
   const repository = useGameStore((s) => s.repository);
   const busy = useGameStore((s) => s.busy);
   const error = useGameStore((s) => s.error);
   const registerRepository = useGameStore((s) => s.registerRepository);
+  const probePath = useGameStore((s) => s.probePath);
+  const bootstrapRepository = useGameStore((s) => s.bootstrapRepository);
   const startWalk = useGameStore((s) => s.startWalk);
   const resumeWalk = useGameStore((s) => s.resumeWalk);
   const clearError = useGameStore((s) => s.clearError);
 
-  const [gitVersion, setGitVersion] = useState<string | null>(null);
+  const [gitReady, setGitReady] = useState(false);
   const [gitError, setGitError] = useState<string | null>(null);
-  const [seed, setSeed] = useState("walk");
-  const [step, setStep] = useState<"pick" | "seed">(repository ? "seed" : "pick");
+  const [seed, setSeed] = useState("Improve navigation");
+  const [step, setStep] = useState<FlowStep>(repository ? "project" : "welcome");
+  const [consentUpload, setConsentUpload] = useState(false);
+  const [consentApply, setConsentApply] = useState(false);
+  const [consentCommit, setConsentCommit] = useState(false);
   const [openAiStatus, setOpenAiStatus] = useState<OpenAiKeyStatus>({ configured: false });
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyMessage, setKeyMessage] = useState<string | null>(null);
+  const [showResume, setShowResume] = useState(false);
+  const [pendingPath, setPendingPath] = useState<string | null>(null);
+  const [buildDescription, setBuildDescription] = useState("");
+
+  const stepIndex = Math.max(0, STEPS.indexOf(step === "bootstrap" ? "welcome" : step));
 
   useEffect(() => {
-    if (repository) setStep("seed");
-  }, [repository]);
+    if (repository && step === "welcome") setStep("project");
+  }, [repository, step]);
 
   useEffect(() => {
     void checkGit()
-      .then((v) => {
-        setGitVersion(v);
+      .then(() => {
+        setGitReady(true);
         setGitError(null);
       })
       .catch((e) => {
-        setGitVersion(null);
+        setGitReady(false);
         setGitError(e instanceof Error ? e.message : String(e));
       });
     void getOpenAiKeyStatus()
@@ -46,13 +66,58 @@ export function StartScreen() {
       .catch(() => setOpenAiStatus({ configured: false }));
   }, []);
 
+  const projectLabel = useMemo(
+    () => (repository ? folderName(repository.path) : null),
+    [repository],
+  );
+
+  const pendingLabel = useMemo(
+    () => (pendingPath ? folderName(pendingPath) : null),
+    [pendingPath],
+  );
+
   const onPick = async () => {
     clearError();
     const path = await pickRepositoryDirectory();
     if (!path) return;
     try {
-      await registerRepository(path);
-      setStep("seed");
+      const probe = await probePath(path);
+      if (probe.status === "bootstrap") {
+        setPendingPath(probe.path);
+        setBuildDescription("");
+        setConsentUpload(false);
+        setConsentApply(false);
+        setConsentCommit(false);
+        setShowResume(false);
+        setStep("bootstrap");
+        return;
+      }
+      if (probe.status === "ready") {
+        await registerRepository(probe.path);
+        setPendingPath(null);
+        setConsentUpload(false);
+        setConsentApply(false);
+        setConsentCommit(false);
+        setShowResume(false);
+        setStep("project");
+        return;
+      }
+      // rejected: store already surfaces error
+    } catch {
+      // store surfaces error
+    }
+  };
+
+  const onBootstrap = async () => {
+    if (!pendingPath) return;
+    const description = buildDescription.trim();
+    if (!description) return;
+    clearError();
+    try {
+      await bootstrapRepository(pendingPath, description);
+      setSeed(description.slice(0, 80));
+      setPendingPath(null);
+      setStep("connect");
     } catch {
       // store surfaces error
     }
@@ -65,7 +130,7 @@ export function StartScreen() {
       const status = await setOpenAiKey(apiKeyInput.trim());
       setOpenAiStatus(status);
       setApiKeyInput("");
-      setKeyMessage("OpenAI key saved. New chunks will use nearby text for generation.");
+      setKeyMessage("Connected. Your key stays on this device.");
     } catch (e) {
       setKeyMessage(e instanceof Error ? e.message : String(e));
     } finally {
@@ -80,7 +145,7 @@ export function StartScreen() {
       const status = await clearOpenAiKey();
       setOpenAiStatus(status);
       setApiKeyInput("");
-      setKeyMessage("OpenAI key removed. Falling back to local generation.");
+      setKeyMessage("Key removed.");
     } catch (e) {
       setKeyMessage(e instanceof Error ? e.message : String(e));
     } finally {
@@ -88,135 +153,348 @@ export function StartScreen() {
     }
   };
 
+  const consented = consentUpload && consentApply && consentCommit;
+  const canStart = !!seed.trim() && consented;
+  const canBootstrap = !!pendingPath && !!buildDescription.trim();
+
+  const goBack = () => {
+    clearError();
+    if (step === "bootstrap") {
+      setPendingPath(null);
+      setBuildDescription("");
+      setStep("welcome");
+      return;
+    }
+    const prev = STEPS[stepIndex - 1];
+    if (prev) setStep(prev);
+  };
+
+  const goNextFromProject = () => {
+    clearError();
+    setStep("connect");
+  };
+
+  const showProgress = step !== "welcome" && step !== "bootstrap";
+
   return (
     <div className="start-screen">
       <div className="start-atmosphere" aria-hidden />
       <main className="start-panel">
-        <p className="eyebrow">Local-first · Offline-ready</p>
-        <h1>Walkvibe</h1>
-        <p className="lede">
-          Walk a semantic landscape inside a local Git repository. Collect text,
-          earn points, and commit your finds — without leaving your machine.
-        </p>
+        {showProgress && (
+          <header className="start-header">
+            <p className="eyebrow">Walkvibe</p>
+            <nav className="step-dots" aria-label="Setup progress">
+              {STEPS.map((id, i) => (
+                <span
+                  key={id}
+                  className={
+                    i === stepIndex ? "dot active" : i < stepIndex ? "dot done" : "dot"
+                  }
+                  aria-current={i === stepIndex ? "step" : undefined}
+                />
+              ))}
+            </nav>
+          </header>
+        )}
 
-        <div className="status-row">
-          {gitVersion ? (
-            <span className="ok">{gitVersion}</span>
-          ) : (
-            <span className="bad">{gitError ?? "Checking Git…"}</span>
-          )}
-          {" · "}
-          {openAiStatus.configured ? (
-            <span className="ok">OpenAI {openAiStatus.hint}</span>
-          ) : (
-            <span className="muted">OpenAI optional</span>
-          )}
-        </div>
-
-        <section className="step settings-block">
-          <h2>OpenAI generation</h2>
-          <p>
-            Optional. When set, new text is generated from nearby collected and
-            surrounding text via OpenAI. Stored only on this device.
-          </p>
-          {openAiStatus.configured ? (
-            <p className="repo-meta">
-              Key configured: <strong>{openAiStatus.hint}</strong>
+        {step === "welcome" && (
+          <section className="step step-hero">
+            <h1>Walkvibe</h1>
+            <p className="lede">
+              Choose a project, set a goal, then walk into ideas to apply them. Commit
+              when you&apos;re ready.
             </p>
-          ) : null}
-          <input
-            type="password"
-            value={apiKeyInput}
-            onChange={(e) => setApiKeyInput(e.target.value)}
-            placeholder="sk-…"
-            autoComplete="off"
-            spellCheck={false}
-          />
-          <div className="row">
-            {openAiStatus.configured && (
-              <button
-                type="button"
-                className="ghost"
-                disabled={keyBusy}
-                onClick={() => void onClearKey()}
-              >
-                Clear key
-              </button>
+
+            {gitError && (
+              <p className="banner-inline bad" role="alert">
+                Git is required before you can start. {gitError}
+              </p>
             )}
+
             <button
               type="button"
-              disabled={keyBusy || !apiKeyInput.trim()}
-              onClick={() => void onSaveKey()}
+              className="primary-cta"
+              disabled={busy || !gitReady}
+              onClick={() => void onPick()}
             >
-              Save key
-            </button>
-          </div>
-          {keyMessage && <p className="key-message">{keyMessage}</p>}
-        </section>
-
-        {step === "pick" && (
-          <section className="step">
-            <h2>Select folder</h2>
-            <p>
-              Choose a local folder to explore. If it is not a Git repository yet,
-              Walkvibe will initialize one for you.
-            </p>
-            <button type="button" disabled={busy || !gitVersion} onClick={() => void onPick()}>
-              Open folder…
+              Choose a project
             </button>
           </section>
         )}
 
-        {step === "seed" && repository && (
+        {step === "bootstrap" && pendingPath && (
           <section className="step">
-            <h2>Begin a walk</h2>
-            <p className="repo-path">{repository.path}</p>
-            <p className="repo-meta">
-              Branch <strong>{repository.branch}</strong>
-              {repository.initialized && <span> · Git repository initialized here</span>}
-              {repository.status.hasStagedChanges && (
-                <span className="warn"> · staged changes present — Commit will be blocked</span>
-              )}
+            <header className="start-header">
+              <p className="eyebrow">Walkvibe</p>
+            </header>
+            <h1>What do you want to build?</h1>
+            <p className="lede">
+              This folder is empty, so Walkvibe will create <code>idea.txt</code>, make
+              the first Git commit, then you can walk to grow it.
             </p>
-            <p>Enter a starting word or sentence, or resume a previous walk.</p>
-            <input
-              value={seed}
-              onChange={(e) => setSeed(e.target.value)}
-              placeholder="seed word or sentence"
-              maxLength={80}
+
+            <div className="project-card">
+              <div className="project-card-main">
+                <span className="project-name">{pendingLabel}</span>
+                <span className="project-branch">new project</span>
+              </div>
+            </div>
+
+            <label className="field-label" htmlFor="build-description">
+              Description
+            </label>
+            <textarea
+              id="build-description"
+              value={buildDescription}
+              onChange={(e) => setBuildDescription(e.target.value)}
+              placeholder="e.g. A simple notes app with tags"
+              rows={4}
+              maxLength={8192}
             />
+
             <div className="row">
-              <button type="button" className="ghost" onClick={() => setStep("pick")}>
+              <button type="button" className="ghost" disabled={busy} onClick={goBack}>
                 Back
               </button>
               <button
                 type="button"
-                disabled={busy || !seed.trim()}
-                onClick={() => void startWalk(seed.trim())}
+                disabled={busy || !canBootstrap}
+                onClick={() => void onBootstrap()}
+              >
+                Create starter file
+              </button>
+            </div>
+          </section>
+        )}
+
+        {step === "project" && repository && (
+          <section className="step">
+            <h1>Your project</h1>
+            <p className="lede">
+              Walkvibe will suggest small edits inside this folder. It needs a clean Git
+              checkout on a named branch.
+            </p>
+
+            <div className="project-card">
+              <div className="project-card-main">
+                <span className="project-name">{projectLabel}</span>
+                <span className="project-branch">{repository.branch}</span>
+              </div>
+              <p className="project-note ok">Ready for a coding walk</p>
+            </div>
+
+            {repository.walks.length > 0 && (
+              <div className="resume-block">
+                <button
+                  type="button"
+                  className="text-link resume-toggle"
+                  onClick={() => setShowResume((v) => !v)}
+                >
+                  {showResume ? "Hide saved walks" : `Continue a saved walk (${repository.walks.length})`}
+                </button>
+                {showResume && (
+                  <div className="resume-list">
+                    {repository.walks.map((walk) => (
+                      <button
+                        key={walk.id}
+                        type="button"
+                        className="resume-item"
+                        disabled={busy}
+                        onClick={() => void resumeWalk(walk.id)}
+                      >
+                        <span>{walk.seed}</span>
+                        <span className="resume-meta">
+                          {walk.score} pts · {walk.distance.toFixed(0)} m
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="row">
+              <button
+                type="button"
+                className="ghost"
+                disabled={busy}
+                onClick={() => void onPick()}
+              >
+                Change folder
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={goNextFromProject}
+              >
+                Continue
+              </button>
+            </div>
+          </section>
+        )}
+
+        {step === "connect" && (
+          <section className="step">
+            <h1>Connect OpenAI</h1>
+            <p className="lede">
+              Coding walks use OpenAI to invent the ideas you walk into. Your key stays
+              on this Mac — never in the project.
+            </p>
+
+            {openAiStatus.configured ? (
+              <div className="status-pill ok">
+                Connected {openAiStatus.hint ? `· ${openAiStatus.hint}` : ""}
+              </div>
+            ) : (
+              <div className="status-pill muted">Not connected yet</div>
+            )}
+
+            <label className="field-label" htmlFor="openai-key">
+              API key
+            </label>
+            <input
+              id="openai-key"
+              type="password"
+              value={apiKeyInput}
+              onChange={(e) => setApiKeyInput(e.target.value)}
+              placeholder="Paste your key"
+              autoComplete="off"
+              spellCheck={false}
+            />
+
+            <div className="row">
+              {openAiStatus.configured && (
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={keyBusy}
+                  onClick={() => void onClearKey()}
+                >
+                  Remove
+                </button>
+              )}
+              <button
+                type="button"
+                className="ghost"
+                disabled={keyBusy || !apiKeyInput.trim()}
+                onClick={() => void onSaveKey()}
+              >
+                {openAiStatus.configured ? "Replace key" : "Save key"}
+              </button>
+            </div>
+
+            {keyMessage && <p className="key-message">{keyMessage}</p>}
+            {!openAiStatus.configured && (
+              <p className="hint-soft">
+                You can continue without a key, but new ideas won’t generate until one is
+                saved.
+              </p>
+            )}
+
+            <div className="row">
+              <button type="button" className="ghost" onClick={goBack}>
+                Back
+              </button>
+              <button type="button" onClick={() => setStep("permissions")}>
+                Continue
+              </button>
+            </div>
+          </section>
+        )}
+
+        {step === "permissions" && (
+          <section className="step">
+            <h1>A few permissions</h1>
+            <p className="lede">
+              Turn these on so Walkvibe can suggest edits, apply them when you walk in,
+              and commit when you choose.
+            </p>
+
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={consentUpload}
+                onChange={(e) => setConsentUpload(e.target.checked)}
+              />
+              <span>
+                <strong>Share code snippets</strong>
+                <em>Approved files may be sent to OpenAI to create proposals.</em>
+              </span>
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={consentApply}
+                onChange={(e) => setConsentApply(e.target.checked)}
+              />
+              <span>
+                <strong>Apply on contact</strong>
+                <em>Walking into an idea writes that exact change to your files.</em>
+              </span>
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={consentCommit}
+                onChange={(e) => setConsentCommit(e.target.checked)}
+              />
+              <span>
+                <strong>Local commits</strong>
+                <em>Walking into Commit saves applied changes to Git on this machine.</em>
+              </span>
+            </label>
+
+            <div className="row">
+              <button type="button" className="ghost" onClick={goBack}>
+                Back
+              </button>
+              <button
+                type="button"
+                disabled={!consented}
+                onClick={() => setStep("intention")}
+              >
+                Continue
+              </button>
+            </div>
+          </section>
+        )}
+
+        {step === "intention" && repository && (
+          <section className="step">
+            <h1>What’s the goal?</h1>
+            <p className="lede">
+              Describe what you want to improve. Ideas nearby will follow this intention.
+            </p>
+
+            <label className="field-label" htmlFor="walk-seed">
+              Intention
+            </label>
+            <input
+              id="walk-seed"
+              value={seed}
+              onChange={(e) => setSeed(e.target.value)}
+              placeholder="e.g. Improve navigation"
+              maxLength={80}
+            />
+
+            <div className="row">
+              <button type="button" className="ghost" onClick={goBack}>
+                Back
+              </button>
+              <button
+                type="button"
+                disabled={busy || !canStart}
+                onClick={() =>
+                  void startWalk(seed.trim(), {
+                    consentUpload,
+                    consentApply,
+                    consentCommit,
+                  })
+                }
               >
                 Start walking
               </button>
             </div>
-
-            {repository.walks.length > 0 && (
-              <div className="resume-list">
-                <h3>Resume</h3>
-                {repository.walks.map((walk) => (
-                  <button
-                    key={walk.id}
-                    type="button"
-                    className="resume-item"
-                    disabled={busy}
-                    onClick={() => void resumeWalk(walk.id)}
-                  >
-                    <span>{walk.seed}</span>
-                    <span>
-                      {walk.score} pts · {walk.distance.toFixed(0)} m
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
           </section>
         )}
 

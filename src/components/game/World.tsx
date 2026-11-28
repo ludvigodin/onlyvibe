@@ -4,9 +4,9 @@ import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { useGameStore } from "../../stores/gameStore";
 import { ActionObjectView } from "./ActionObject";
+import { CodeProposalObjectView } from "./CodeProposalObject";
 import { FollowCamera } from "./FollowCamera";
 import { Player } from "./Player";
-import { WordObject } from "./WordObject";
 
 function Ground() {
   return (
@@ -48,7 +48,7 @@ function Scene() {
   const constants = useGameStore((s) => s.constants);
   const pendingCount = useGameStore((s) => s.pendingCount);
   const setPosition = useGameStore((s) => s.setPosition);
-  const tryCollect = useGameStore((s) => s.tryCollect);
+  const tryApplyProposal = useGameStore((s) => s.tryApplyProposal);
   const tryExecuteAction = useGameStore((s) => s.tryExecuteAction);
   const refreshChunks = useGameStore((s) => s.refreshChunks);
   const persistProgress = useGameStore((s) => s.persistProgress);
@@ -65,6 +65,23 @@ function Scene() {
     return () => window.removeEventListener("beforeunload", onUnload);
   }, [persistProgress]);
 
+  // Kick an immediate chunk refresh on enter, then poll while generation is still settling
+  // so proposal labels appear without requiring the player to walk first.
+  useEffect(() => {
+    void refreshChunks();
+    const id = window.setInterval(() => {
+      const status = useGameStore.getState().generationStatus;
+      if (
+        status === "generating" ||
+        status === "needs_openai_key" ||
+        (status != null && status.startsWith("error:"))
+      ) {
+        void refreshChunks();
+      }
+    }, 1200);
+    return () => window.clearInterval(id);
+  }, [refreshChunks]);
+
   const onMoved = (pos: [number, number, number], distanceDelta: number) => {
     setPosition(pos, distanceDelta);
 
@@ -78,25 +95,46 @@ function Scene() {
       void persistProgress();
     }
 
-    for (const obj of useGameStore.getState().objects) {
+    const state = useGameStore.getState();
+    if (state.mutating) return;
+
+    const radius = state.constants.interactionRadius;
+    const candidates: { id: string; dist: number; kind: "action" | "proposal" }[] =
+      [];
+
+    for (const obj of state.objects) {
       const dx = obj.position[0] - pos[0];
       const dz = obj.position[2] - pos[2];
       const dist = Math.hypot(dx, dz);
-      if (dist > constants.collectionRadius) {
+      if (dist > radius) {
         triggered.current.delete(obj.id);
         continue;
       }
       if (triggered.current.has(obj.id)) continue;
-      triggered.current.add(obj.id);
+
       if (obj.type === "action") {
-        if (pendingCount > 0 && obj.status === "available") {
-          void tryExecuteAction(obj.id);
+        if (state.pendingCount > 0 && obj.status === "available") {
+          candidates.push({ id: obj.id, dist, kind: "action" });
         }
-      } else if (!obj.collected) {
-        void tryCollect(obj.id);
+      } else if (obj.type === "proposal") {
+        if (obj.status === "ready") {
+          candidates.push({ id: obj.id, dist, kind: "proposal" });
+        }
       }
     }
+
+    if (candidates.length === 0) return;
+    candidates.sort((a, b) => a.dist - b.dist || a.id.localeCompare(b.id));
+    const chosen = candidates[0];
+    triggered.current.add(chosen.id);
+    if (chosen.kind === "action") {
+      void tryExecuteAction(chosen.id);
+    } else {
+      void tryApplyProposal(chosen.id);
+    }
   };
+
+  const previewRadius = constants.interactionRadius * 3;
 
   return (
     <>
@@ -105,24 +143,31 @@ function Scene() {
       <FollowCamera target={position} />
       <Ground />
       <Player onMoved={onMoved} />
-      {objects.map((obj) =>
-        obj.type === "action" ? (
-          <ActionObjectView
+      {objects.map((obj) => {
+        if (obj.type === "action") {
+          return (
+            <ActionObjectView
+              key={obj.id}
+              object={obj}
+              player={position}
+              visibilityRadius={constants.visibilityRadius}
+              pendingCount={pendingCount}
+            />
+          );
+        }
+        const dx = obj.position[0] - position[0];
+        const dz = obj.position[2] - position[2];
+        const dist = Math.hypot(dx, dz);
+        return (
+          <CodeProposalObjectView
             key={obj.id}
             object={obj}
             player={position}
             visibilityRadius={constants.visibilityRadius}
-            pendingCount={pendingCount}
+            showPreview={dist <= previewRadius && dist > constants.interactionRadius}
           />
-        ) : (
-          <WordObject
-            key={obj.id}
-            object={obj}
-            player={position}
-            visibilityRadius={constants.visibilityRadius}
-          />
-        ),
-      )}
+        );
+      })}
     </>
   );
 }

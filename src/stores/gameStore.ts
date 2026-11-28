@@ -1,17 +1,24 @@
 import { create } from "zustand";
 import {
-  collectObject as collectObjectApi,
+  applyProposal as applyProposalApi,
+  bootstrapCodingRepository,
   createWalk,
   executeAction as executeActionApi,
   generateChunk,
   loadWalk,
-  openRepository,
+  openCodingRepository,
+  probeCodingPath,
   resumeLastSession,
+  repinCodingHead as repinCodingHeadApi,
+  retryGeneration as retryGenerationApi,
   saveWalk,
+  setCodingPaused as setCodingPausedApi,
+  type CodingPathProbe,
 } from "../services/tauri";
 import {
   DEFAULT_CONSTANTS,
   normalizeObject,
+  type CreateWalkOptions,
   type GameConstants,
   type OpenRepositoryResult,
   type Position,
@@ -38,36 +45,53 @@ type GameStore = {
   objects: WorldObject[];
   constants: GameConstants;
   lastCommitHash: string | null;
-  collecting: Set<string>;
+  mutating: boolean;
+  workspaceRevision: number;
+  generationStatus: string | null;
+  recoveryStatus: string | null;
+  lastAppliedTitle: string | null;
+  codingPaused: boolean;
+  tombstones: Set<string>;
+  refreshEpoch: number;
   setError: (error: string | null) => void;
   clearError: () => void;
+  clearLastCommit: () => void;
   bootstrap: () => Promise<void>;
   registerRepository: (path: string) => Promise<OpenRepositoryResult>;
-  startWalk: (seed: string) => Promise<void>;
+  probePath: (path: string) => Promise<CodingPathProbe>;
+  bootstrapRepository: (
+    path: string,
+    description: string,
+  ) => Promise<OpenRepositoryResult>;
+  startWalk: (seed: string, options: CreateWalkOptions) => Promise<void>;
   resumeWalk: (sessionId: string) => Promise<void>;
   applyWalkState: (state: Awaited<ReturnType<typeof createWalk>>) => void;
   setPosition: (position: Position, distanceDelta: number) => void;
-  syncObjects: (dtos: WorldObjectDto[]) => void;
+  syncObjects: (dtos: WorldObjectDto[], revision?: number) => void;
   refreshChunks: () => Promise<void>;
-  tryCollect: (objectId: string) => Promise<void>;
+  tryApplyProposal: (objectId: string) => Promise<void>;
   tryExecuteAction: (actionId: string) => Promise<void>;
+  setPaused: (paused: boolean) => Promise<void>;
+  retryGeneration: () => Promise<void>;
+  continueOnCurrentHead: () => Promise<void>;
   persistProgress: () => Promise<void>;
   returnToStart: () => void;
 };
 
-function mergeObjects(existing: WorldObject[], incoming: WorldObject[]): WorldObject[] {
+function mergeObjects(
+  existing: WorldObject[],
+  incoming: WorldObject[],
+  tombstones: Set<string>,
+): WorldObject[] {
   const map = new Map<string, WorldObject>();
   for (const obj of existing) {
-    if (obj.type === "action" && obj.status === "completed") continue;
-    if (obj.type !== "action" && obj.collected) continue;
+    if (tombstones.has(obj.id)) continue;
+    if (obj.type === "proposal" && (obj.collected || obj.status === "stale")) continue;
     map.set(obj.id, obj);
   }
   for (const obj of incoming) {
-    if (obj.type === "action" && obj.status === "completed") {
-      map.delete(obj.id);
-      continue;
-    }
-    if (obj.type !== "action" && obj.collected) {
+    if (tombstones.has(obj.id)) continue;
+    if (obj.type === "proposal" && (obj.collected || obj.status === "stale")) {
       map.delete(obj.id);
       continue;
     }
@@ -93,10 +117,18 @@ export const useGameStore = create<GameStore>((set, get) => ({
   objects: [],
   constants: DEFAULT_CONSTANTS,
   lastCommitHash: null,
-  collecting: new Set(),
+  mutating: false,
+  workspaceRevision: 0,
+  generationStatus: null,
+  recoveryStatus: null,
+  lastAppliedTitle: null,
+  codingPaused: false,
+  tombstones: new Set(),
+  refreshEpoch: 0,
 
   setError: (error) => set({ error }),
   clearError: () => set({ error: null }),
+  clearLastCommit: () => set({ lastCommitHash: null }),
 
   bootstrap: async () => {
     if (get().booted) return;
@@ -135,8 +167,44 @@ export const useGameStore = create<GameStore>((set, get) => ({
   registerRepository: async (path) => {
     set({ busy: true, error: null });
     try {
-      const repository = await openRepository(path);
+      const repository = await openCodingRepository(path);
       set({ repository, branch: repository.branch, repoPath: repository.path, busy: false });
+      return repository;
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      set({ busy: false, error: message });
+      throw e;
+    }
+  },
+
+  probePath: async (path) => {
+    set({ busy: true, error: null });
+    try {
+      const probe = await probeCodingPath(path);
+      set({ busy: false });
+      if (probe.status === "rejected") {
+        const message = probe.message || "This folder cannot be used";
+        set({ error: message });
+      }
+      return probe;
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      set({ busy: false, error: message });
+      throw e;
+    }
+  },
+
+  bootstrapRepository: async (path, description) => {
+    set({ busy: true, error: null });
+    try {
+      const repository = await bootstrapCodingRepository(path, description);
+      set({
+        repository,
+        branch: repository.branch,
+        repoPath: repository.path,
+        seed: description.trim().slice(0, 80),
+        busy: false,
+      });
       return repository;
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -161,12 +229,19 @@ export const useGameStore = create<GameStore>((set, get) => ({
       repoPath: state.path,
       objects,
       constants: state.constants,
+      workspaceRevision: state.workspaceRevision,
+      generationStatus: state.generationStatus ?? null,
+      recoveryStatus: state.recoveryStatus ?? null,
+      lastAppliedTitle: state.lastAppliedTitle ?? null,
+      codingPaused: state.codingPaused,
+      tombstones: new Set(),
       busy: false,
+      mutating: false,
       error: null,
     });
   },
 
-  startWalk: async (seed) => {
+  startWalk: async (seed, options) => {
     const repo = get().repository;
     if (!repo) {
       set({ error: "Select a repository first" });
@@ -174,7 +249,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }
     set({ busy: true, error: null });
     try {
-      const state = await createWalk(repo.repositoryId, seed);
+      const state = await createWalk(repo.repositoryId, seed, options);
       get().applyWalkState(state);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -200,57 +275,105 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }));
   },
 
-  syncObjects: (dtos) => {
+  syncObjects: (dtos, revision) => {
     const incoming = dtos
       .map(normalizeObject)
       .filter((o): o is WorldObject => o != null);
-    set((s) => ({ objects: mergeObjects(s.objects, incoming) }));
+    set((s) => {
+      if (revision != null && revision < s.workspaceRevision) {
+        return s;
+      }
+      return {
+        objects: mergeObjects(s.objects, incoming, s.tombstones),
+        workspaceRevision: revision ?? s.workspaceRevision,
+      };
+    });
   },
 
   refreshChunks: async () => {
-    const { sessionId, position } = get();
+    const { sessionId, position, refreshEpoch } = get();
     if (!sessionId) return;
+    const epoch = refreshEpoch + 1;
+    set({ refreshEpoch: epoch });
     try {
-      const dtos = await generateChunk(sessionId, position);
-      get().syncObjects(dtos);
+      const nearby = await generateChunk(sessionId, position);
+      if (get().refreshEpoch !== epoch || get().sessionId !== sessionId) return;
+      get().syncObjects(nearby.objects, nearby.workspaceRevision);
+      set({
+        pendingCount: nearby.pendingCount,
+        workspaceRevision: nearby.workspaceRevision,
+        generationStatus: nearby.generationStatus ?? null,
+        recoveryStatus: nearby.recoveryStatus ?? null,
+        codingPaused: nearby.codingPaused,
+        lastAppliedTitle: nearby.lastAppliedTitle ?? get().lastAppliedTitle,
+      });
     } catch (e) {
+      if (get().refreshEpoch !== epoch || get().sessionId !== sessionId) return;
       const message = e instanceof Error ? e.message : String(e);
       set({ error: message });
     }
   },
 
-  tryCollect: async (objectId) => {
-    const { sessionId, collecting } = get();
-    if (!sessionId || collecting.has(objectId)) return;
-    const next = new Set(collecting);
-    next.add(objectId);
-    set({ collecting: next });
-    // Optimistic hide
+  tryApplyProposal: async (objectId) => {
+    const { sessionId, mutating } = get();
+    if (!sessionId || mutating) return;
+
     set((s) => ({
-      objects: s.objects.filter((o) => o.id !== objectId || o.type === "action"),
+      mutating: true,
+      objects: s.objects.map((o) =>
+        o.id === objectId && o.type === "proposal"
+          ? { ...o, status: "applying" as const }
+          : o,
+      ),
     }));
+
     try {
-      const result = await collectObjectApi(sessionId, objectId);
-      set({
-        score: result.score,
-        pendingCount: result.pendingCount,
-      });
+      const result = await applyProposalApi(sessionId, objectId);
+      if (result.success && (result.applied || result.alreadyApplied)) {
+        const tombs = new Set(get().tombstones);
+        tombs.add(objectId);
+        set((s) => ({
+          mutating: false,
+          score: result.score ?? s.score,
+          pendingCount: result.pendingCount ?? s.pendingCount,
+          workspaceRevision: result.workspaceRevision ?? s.workspaceRevision,
+          lastAppliedTitle: result.title ?? s.lastAppliedTitle,
+          tombstones: tombs,
+          objects: s.objects.filter((o) => o.id !== objectId),
+          error: null,
+        }));
+        await get().refreshChunks();
+      } else {
+        set((s) => ({
+          mutating: false,
+          error: result.message,
+          objects: s.objects.map((o) =>
+            o.id === objectId && o.type === "proposal"
+              ? { ...o, status: "ready" as const }
+              : o,
+          ),
+        }));
+      }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      set({ error: message });
-      await get().refreshChunks();
-    } finally {
-      const done = new Set(get().collecting);
-      done.delete(objectId);
-      set({ collecting: done });
+      set((s) => ({
+        mutating: false,
+        error: message,
+        objects: s.objects.map((o) =>
+          o.id === objectId && o.type === "proposal"
+            ? { ...o, status: "ready" as const }
+            : o,
+        ),
+      }));
     }
   },
 
   tryExecuteAction: async (actionId) => {
-    const { sessionId } = get();
-    if (!sessionId) return;
+    const { sessionId, mutating } = get();
+    if (!sessionId || mutating) return;
     set((s) => ({
       busy: true,
+      mutating: true,
       objects: s.objects.map((o) =>
         o.id === actionId && o.type === "action"
           ? { ...o, status: "running" as const }
@@ -262,15 +385,23 @@ export const useGameStore = create<GameStore>((set, get) => ({
       if (result.success) {
         set((s) => ({
           busy: false,
+          mutating: false,
           score: result.score ?? s.score,
           pendingCount: result.pendingCount ?? 0,
           lastCommitHash: result.commitHash ?? null,
-          objects: s.objects.filter((o) => o.id !== actionId),
+          // The Commit portal is reusable.
+          objects: s.objects.map((o) =>
+            o.id === actionId && o.type === "action"
+              ? { ...o, status: "available" as const }
+              : o,
+          ),
           error: null,
         }));
+        await get().refreshChunks();
       } else {
         set((s) => ({
           busy: false,
+          mutating: false,
           error: result.message,
           score: result.score ?? s.score,
           pendingCount: result.pendingCount ?? s.pendingCount,
@@ -285,6 +416,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
       const message = e instanceof Error ? e.message : String(e);
       set((s) => ({
         busy: false,
+        mutating: false,
         error: message,
         objects: s.objects.map((o) =>
           o.id === actionId && o.type === "action"
@@ -295,9 +427,51 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }
   },
 
-  persistProgress: async () => {
-    const { sessionId, position, distance } = get();
+  setPaused: async (paused) => {
+    const { sessionId } = get();
     if (!sessionId) return;
+    try {
+      await setCodingPausedApi(sessionId, paused);
+      set({
+        codingPaused: paused,
+        generationStatus: paused ? "paused" : null,
+      });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      set({ error: message });
+    }
+  },
+
+  retryGeneration: async () => {
+    const { sessionId } = get();
+    if (!sessionId) return;
+    try {
+      await retryGenerationApi(sessionId);
+      await get().refreshChunks();
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      set({ error: message });
+    }
+  },
+
+  continueOnCurrentHead: async () => {
+    const { sessionId } = get();
+    if (!sessionId) return;
+    set({ busy: true, error: null });
+    try {
+      const state = await repinCodingHeadApi(sessionId);
+      get().applyWalkState(state);
+      set({ busy: false, error: null });
+      await get().refreshChunks();
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      set({ busy: false, error: message });
+    }
+  },
+
+  persistProgress: async () => {
+    const { sessionId, position, distance, mutating } = get();
+    if (!sessionId || mutating) return;
     try {
       await saveWalk(sessionId, position, distance);
     } catch {
@@ -306,12 +480,20 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   returnToStart: () => {
+    if (get().mutating) {
+      set({ error: "Wait for the current apply/commit to finish before leaving" });
+      return;
+    }
     void get().persistProgress();
     set({
       screen: "start",
       sessionId: null,
       objects: [],
       lastCommitHash: null,
+      lastAppliedTitle: null,
+      recoveryStatus: null,
+      generationStatus: null,
+      tombstones: new Set(),
       error: null,
     });
   },

@@ -40,7 +40,7 @@ function App() {
       <div className="start-screen">
         <div className="start-atmosphere" aria-hidden />
         <main className="start-panel">
-          <p className="eyebrow">Local-first · Offline-ready</p>
+          <p className="eyebrow">Local-first</p>
           <h1>Walkvibe</h1>
           <p className="lede">Opening your last walk…</p>
         </main>

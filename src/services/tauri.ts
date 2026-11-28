@@ -1,13 +1,15 @@
 import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
-  CollectResult,
+  ApplyProposalResult,
+  CreateWalkOptions,
   ExecuteActionResult,
   GitStatus,
+  NearbyWorld,
   OpenRepositoryResult,
   Position,
+  ProposalPreview,
   WalkState,
-  WorldObjectDto,
 } from "../types/game";
 
 function ensureTauri(): void {
@@ -64,6 +66,7 @@ export async function resumeLastSession(): Promise<StartupSession> {
 export type OpenAiKeyStatus = {
   configured: boolean;
   hint?: string | null;
+  storage?: string | null;
 };
 
 export async function getOpenAiKeyStatus(): Promise<OpenAiKeyStatus> {
@@ -80,9 +83,32 @@ export async function clearOpenAiKey(): Promise<OpenAiKeyStatus> {
   return invoke<OpenAiKeyStatus>("clear_openai_key");
 }
 
-export async function openRepository(path: string): Promise<OpenRepositoryResult> {
-  return invoke<OpenRepositoryResult>("open_repository", {
+export async function openCodingRepository(
+  path: string,
+): Promise<OpenRepositoryResult> {
+  return invoke<OpenRepositoryResult>("open_coding_repository", {
     args: { path },
+  });
+}
+
+export type CodingPathProbe = {
+  status: "ready" | "bootstrap" | "rejected";
+  path: string;
+  message?: string | null;
+};
+
+export async function probeCodingPath(path: string): Promise<CodingPathProbe> {
+  return invoke<CodingPathProbe>("probe_coding_path", {
+    args: { path },
+  });
+}
+
+export async function bootstrapCodingRepository(
+  path: string,
+  description: string,
+): Promise<OpenRepositoryResult> {
+  return invoke<OpenRepositoryResult>("bootstrap_coding_repository", {
+    args: { path, description },
   });
 }
 
@@ -95,9 +121,16 @@ export async function getRepositoryStatus(
 export async function createWalk(
   repositoryId: string,
   seed: string,
+  options: CreateWalkOptions,
 ): Promise<WalkState> {
   return invoke<WalkState>("create_walk", {
-    args: { repositoryId, seed },
+    args: {
+      repositoryId,
+      seed,
+      consentUpload: options.consentUpload,
+      consentApply: options.consentApply,
+      consentCommit: options.consentCommit,
+    },
   });
 }
 
@@ -118,19 +151,46 @@ export async function saveWalk(
 export async function generateChunk(
   sessionId: string,
   position: Position,
-): Promise<WorldObjectDto[]> {
-  return invoke<WorldObjectDto[]>("generate_chunk", {
+): Promise<NearbyWorld> {
+  return invoke<NearbyWorld>("generate_chunk", {
     args: { sessionId, position },
   });
 }
 
-export async function collectObject(
+export async function applyProposal(
   sessionId: string,
   objectId: string,
-): Promise<CollectResult> {
-  return invoke<CollectResult>("collect_object", {
+): Promise<ApplyProposalResult> {
+  return invoke<ApplyProposalResult>("apply_proposal", {
     args: { sessionId, objectId },
   });
+}
+
+export async function getProposalPreview(
+  sessionId: string,
+  objectId: string,
+): Promise<ProposalPreview> {
+  return invoke<ProposalPreview>("get_proposal_preview", {
+    sessionId,
+    objectId,
+  });
+}
+
+export async function setCodingPaused(
+  sessionId: string,
+  paused: boolean,
+): Promise<void> {
+  return invoke<void>("set_coding_paused", {
+    args: { sessionId, paused },
+  });
+}
+
+export async function retryGeneration(sessionId: string): Promise<void> {
+  return invoke<void>("retry_generation", { sessionId });
+}
+
+export async function repinCodingHead(sessionId: string): Promise<WalkState> {
+  return invoke<WalkState>("repin_coding_head", { sessionId });
 }
 
 export async function executeAction(

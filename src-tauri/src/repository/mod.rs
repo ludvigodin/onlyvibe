@@ -13,8 +13,7 @@ pub struct OpenRepositoryResult {
     pub path: String,
     pub branch: String,
     pub status: GitStatus,
-    pub authorized_commits: bool,
-    pub initialized: bool,
+    /// Coding walks previously started in this checkout.
     pub walks: Vec<WalkSummary>,
 }
 
@@ -28,47 +27,84 @@ pub struct WalkSummary {
     pub updated_at: String,
 }
 
-pub fn open_repository(db: &Database, path: &str) -> AppResult<OpenRepositoryResult> {
-    let path = Path::new(path);
-    let (root_path, initialized) = git::ensure_git_repository(path)?;
-    let status = git::inspect_repository(&root_path)?;
+/// Strict enrollment for coding walks. Runs Git only (no database) and never initializes a
+/// repository. Fails unless the checkout is clean, on a named branch with an existing HEAD.
+pub fn enroll_coding_repository(path: &str) -> AppResult<(git::CodingRepoInfo, GitStatus)> {
+    let info = git::inspect_coding_repository(Path::new(path))?;
+    let status = git::inspect_repository(Path::new(&info.root))?;
     if !status.available {
         return Err(AppError::GitUnavailable(status.message));
     }
-    if !status.safe {
-        return Err(AppError::InvalidRepository(status.message));
-    }
-    let root = status
-        .root
-        .clone()
-        .unwrap_or_else(|| root_path.to_string_lossy().to_string());
-    let branch = status
-        .branch
-        .clone()
-        .ok_or_else(|| AppError::InvalidRepository("missing branch".into()))?;
+    Ok((info, status))
+}
 
+/// Classify a folder before open: ready to enroll, empty-folder bootstrap, or rejected.
+pub fn probe_coding_path(path: &str) -> AppResult<git::CodingPathProbe> {
+    git::probe_coding_path(Path::new(path))
+}
+
+/// Explicit bootstrap for an empty (or unborn) folder: write `idea.txt`, init if needed,
+/// initial commit, then the same enrollment identity as `enroll_coding_repository`.
+pub fn bootstrap_coding_repository(
+    path: &str,
+    description: &str,
+) -> AppResult<(git::CodingRepoInfo, GitStatus)> {
+    let info = git::bootstrap_coding_repository(Path::new(path), description)?;
+    let status = git::inspect_repository(Path::new(&info.root))?;
+    if !status.available {
+        return Err(AppError::GitUnavailable(status.message));
+    }
+    Ok((info, status))
+}
+
+/// Register an enrolled checkout. Opening is not authorization: the write/commit grant lives on
+/// the walk (consents).
+pub fn register_coding_repository(
+    db: &Database,
+    info: &git::CodingRepoInfo,
+    status: GitStatus,
+) -> AppResult<OpenRepositoryResult> {
     let now = Utc::now().to_rfc3339();
-    let existing = db.get_repository_by_path(&root)?;
+    let existing = db.get_repository_by_path(&info.root)?;
     let repo_id = existing
         .as_ref()
         .map(|r| r.id.clone())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-    db.upsert_repository(&RepositoryRow {
-        id: repo_id.clone(),
-        path: root.clone(),
-        branch: branch.clone(),
-        authorized_commits: true,
+    let repo = RepositoryRow {
+        id: repo_id,
+        path: info.root.clone(),
+        branch: info.branch.clone(),
         created_at: existing
             .as_ref()
             .map(|r| r.created_at.clone())
             .unwrap_or_else(|| now.clone()),
         updated_at: now,
-    })?;
-    db.set_setting(Database::SETTING_LAST_REPO_PATH, &root)?;
+    };
+    db.upsert_repository(&repo)?;
+    open_result(db, &repo, status)
+}
 
+/// Re-open an already registered checkout when resuming a session. Resuming does not require a
+/// clean tree (applied-but-uncommitted edits are expected); each walk revalidates the checkout
+/// before it generates, applies or commits.
+pub fn resume_registered_repository(db: &Database, path: &str) -> AppResult<OpenRepositoryResult> {
+    let repo = db
+        .get_repository_by_path(path)?
+        .ok_or_else(|| AppError::NotFound("repository not registered".into()))?;
+    let status = git::inspect_repository(Path::new(&repo.path))?;
+    if !status.available {
+        return Err(AppError::GitUnavailable(status.message));
+    }
+    open_result(db, &repo, status)
+}
+
+fn open_result(
+    db: &Database,
+    repo: &RepositoryRow,
+    status: GitStatus,
+) -> AppResult<OpenRepositoryResult> {
     let walks = db
-        .list_walks_for_repo(&repo_id)?
+        .list_walks_for_repo(&repo.id)?
         .into_iter()
         .map(|w| WalkSummary {
             id: w.id,
@@ -78,14 +114,11 @@ pub fn open_repository(db: &Database, path: &str) -> AppResult<OpenRepositoryRes
             updated_at: w.updated_at,
         })
         .collect();
-
     Ok(OpenRepositoryResult {
-        repository_id: repo_id,
-        path: root,
-        branch,
+        repository_id: repo.id.clone(),
+        path: repo.path.clone(),
+        branch: repo.branch.clone(),
         status,
-        authorized_commits: true,
-        initialized,
         walks,
     })
 }
