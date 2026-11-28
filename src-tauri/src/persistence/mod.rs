@@ -393,7 +393,7 @@ impl Database {
     }
 
     pub fn default_path(app_data: &Path) -> PathBuf {
-        app_data.join("walkvibe.db")
+        app_data.join("onlyvibe.db")
     }
 
     pub const SETTING_LAST_REPO_PATH: &'static str = "last_repository_path";

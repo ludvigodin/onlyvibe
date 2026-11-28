@@ -143,7 +143,7 @@ impl Database {
     /// branch with no ambiguous journals.
     pub fn repin_walk_head(&self, walk_id: &str, new_head: &str, now: &str) -> AppResult<i64> {
         let tx = self.conn.unchecked_transaction()?;
-        // Tree matches the new HEAD: drop Walkvibe's pending ledger without awarding a commit.
+        // Tree matches the new HEAD: drop OnlyVibe's pending ledger without awarding a commit.
         let open: Vec<(String, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT id, state FROM code_commit_batches
@@ -161,7 +161,7 @@ impl Database {
         for (id, state) in &open {
             if state == "committing" {
                 return Err(AppError::UnsafeGitState(
-                    "a Walkvibe commit is still in progress; wait or recover before continuing"
+                    "a OnlyVibe commit is still in progress; wait or recover before continuing"
                         .into(),
                 ));
             }
@@ -170,7 +170,7 @@ impl Database {
                  WHERE id=?1 AND state != 'committed'",
                 params![
                     id,
-                    "HEAD moved outside Walkvibe while the tree was clean",
+                    "HEAD moved outside OnlyVibe while the tree was clean",
                     now
                 ],
             )?;

@@ -149,7 +149,7 @@ pub fn validate_candidates(
 
 // ---------------------------------------------------------------------------- fixture
 
-/// Deterministic provider for tests and demos (`WALKVIBE_CODE_PROVIDER=fixture`): appends a
+/// Deterministic provider for tests and demos (`ONLYVIBE_CODE_PROVIDER=fixture`): appends a
 /// comment to up to `max` approved tracked files. Works fully offline.
 pub struct FixtureCodeProvider;
 
@@ -182,7 +182,7 @@ impl CodeProvider for FixtureCodeProvider {
             let file = &ctx.files[i % ctx.files.len()];
             let variant = i / ctx.files.len();
             let note = format!(
-                "walkvibe fixture edit r{} v{} for {}",
+                "onlyvibe fixture edit r{} v{} for {}",
                 ctx.revision, variant, file.path
             );
             let mut text = file.text.clone();
@@ -249,7 +249,7 @@ struct ProposalItem {
 
 impl OpenAiCodeProvider {
     pub fn new(api_key: String) -> Self {
-        let model = std::env::var("WALKVIBE_OPENAI_MODEL")
+        let model = std::env::var("ONLYVIBE_OPENAI_MODEL")
             .ok()
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_OPENAI_CODE_MODEL.into());
@@ -425,9 +425,9 @@ impl CodeProvider for OpenAiCodeProvider {
     }
 }
 
-/// Whether the fixture provider is selected (`WALKVIBE_CODE_PROVIDER=fixture`).
+/// Whether the fixture provider is selected (`ONLYVIBE_CODE_PROVIDER=fixture`).
 pub fn fixture_selected() -> bool {
-    std::env::var("WALKVIBE_CODE_PROVIDER")
+    std::env::var("ONLYVIBE_CODE_PROVIDER")
         .map(|v| v.trim().eq_ignore_ascii_case("fixture"))
         .unwrap_or(false)
 }

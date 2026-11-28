@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Resolve a stable macOS code-signing identity for local `tauri dev`.
-# Prints the identity name on stdout. Creates "Walkvibe Dev" when nothing else fits.
+# Prints the identity name on stdout. Creates "OnlyVibe Dev" when nothing else fits.
 #
 # Why: ad-hoc signatures change every rebuild, so Keychain/TCC re-prompt. A stable
 # identity keeps grants across cargo/tauri restarts.
 set -euo pipefail
 
-IDENTITY_NAME="${WALKVIBE_DEV_SIGNING_IDENTITY:-}"
-PIN_FILE="${WALKVIBE_DEV_SIGNING_PIN:-$HOME/Library/Application Support/Walkvibe/dev-signing-identity}"
+IDENTITY_NAME="${ONLYVIBE_DEV_SIGNING_IDENTITY:-}"
+PIN_FILE="${ONLYVIBE_DEV_SIGNING_PIN:-$HOME/Library/Application Support/OnlyVibe/dev-signing-identity}"
 KEYCHAIN="${HOME}/Library/Keychains/login.keychain-db"
-CREATED_NAME="Walkvibe Dev"
+CREATED_NAME="OnlyVibe Dev"
 
 list_identities() {
   security find-identity -v -p codesigning 2>/dev/null || true
@@ -26,14 +26,14 @@ pin_identity() {
   printf '%s\n' "$name" >"$PIN_FILE"
 }
 
-create_walkvibe_dev_identity() {
+create_onlyvibe_dev_identity() {
   local tmp key cert p12 conf p12_pass legacy_args=()
   tmp="$(mktemp -d)"
-  key="${tmp}/walkvibe-dev.key"
-  cert="${tmp}/walkvibe-dev.crt"
-  p12="${tmp}/walkvibe-dev.p12"
+  key="${tmp}/onlyvibe-dev.key"
+  cert="${tmp}/onlyvibe-dev.crt"
+  p12="${tmp}/onlyvibe-dev.p12"
   conf="${tmp}/openssl.conf"
-  p12_pass="${WALKVIBE_DEV_P12_PASS:-walkvibe-dev}"
+  p12_pass="${ONLYVIBE_DEV_P12_PASS:-onlyvibe-dev}"
 
   cleanup() { rm -rf "$tmp"; }
   trap cleanup EXIT
@@ -89,7 +89,7 @@ resolve() {
       printf '%s\n' "$IDENTITY_NAME"
       return
     fi
-    echo "error: WALKVIBE_DEV_SIGNING_IDENTITY='${IDENTITY_NAME}' not found in the keychain" >&2
+    echo "error: ONLYVIBE_DEV_SIGNING_IDENTITY='${IDENTITY_NAME}' not found in the keychain" >&2
     exit 1
   fi
 
@@ -117,7 +117,7 @@ resolve() {
   fi
 
   echo "Creating local code-signing identity \"${CREATED_NAME}\" (one-time)…" >&2
-  create_walkvibe_dev_identity
+  create_onlyvibe_dev_identity
   if ! identity_exists "$CREATED_NAME"; then
     echo "error: failed to create \"${CREATED_NAME}\" code-signing identity" >&2
     exit 1

@@ -1,12 +1,12 @@
 [package]
-name = "walkvibe"
+name = "onlyvibe"
 version = "0.1.0"
-description = "Walkvibe — local-first walking game for Git repositories"
-authors = ["Walkvibe"]
+description = "OnlyVibe — local-first walking game for Git repositories"
+authors = ["OnlyVibe"]
 edition = "2021"
 
 [lib]
-name = "walkvibe_lib"
+name = "onlyvibe_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

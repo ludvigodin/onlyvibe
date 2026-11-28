@@ -25,9 +25,9 @@ function App() {
         <div className="start-atmosphere" aria-hidden />
         <main className="start-panel">
           <p className="eyebrow">Desktop app required</p>
-          <h1>Walkvibe</h1>
+          <h1>OnlyVibe</h1>
           <p className="lede">
-            Open the Walkvibe app window from <code>npm run tauri dev</code>.
+            Open the OnlyVibe app window from <code>npm run tauri dev</code>.
             The browser preview at localhost cannot call Tauri APIs.
           </p>
         </main>
@@ -41,7 +41,7 @@ function App() {
         <div className="start-atmosphere" aria-hidden />
         <main className="start-panel">
           <p className="eyebrow">Local-first</p>
-          <h1>Walkvibe</h1>
+          <h1>OnlyVibe</h1>
           <p className="lede">Opening your last walk…</p>
         </main>
       </div>

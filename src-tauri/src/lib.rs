@@ -47,5 +47,5 @@ pub fn run() {
             commands::clear_openai_key,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Walkvibe");
+        .expect("error while running OnlyVibe");
 }

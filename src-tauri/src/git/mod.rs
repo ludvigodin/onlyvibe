@@ -250,7 +250,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Validate a repo-relative path: normal components only, nothing under `.git`/`.walkvibe`.
+/// Validate a repo-relative path: normal components only, nothing under `.git`/`.walkvibe`/`.onlyvibe`.
 pub fn validate_rel_path(rel: &str) -> AppResult<()> {
     if rel.is_empty() || rel.contains('\0') || rel.contains('\n') {
         return Err(AppError::UnsafeGitState(format!("invalid path {rel:?}")));
@@ -260,7 +260,7 @@ pub fn validate_rel_path(rel: &str) -> AppResult<()> {
         match comp {
             Component::Normal(c) => {
                 let name = c.to_string_lossy().to_lowercase();
-                if name == ".git" || name == ".walkvibe" {
+                if name == ".git" || name == ".walkvibe" || name == ".onlyvibe" {
                     return Err(AppError::UnsafeGitState(format!(
                         "path {rel:?} is reserved"
                     )));
@@ -294,7 +294,7 @@ impl StatusEntry {
     }
 
     /// In-place content change vs HEAD (`" M"`, `"M "`, or `"MM"`). Renames, deletes,
-    /// untracked paths, and type changes are not included — those are never Walkvibe-owned.
+    /// untracked paths, and type changes are not included — those are never OnlyVibe-owned.
     pub fn is_in_place_modification(&self) -> bool {
         self.orig_path.is_none()
             && matches!(
@@ -934,12 +934,12 @@ mod tests {
             .output()
             .unwrap();
         Command::new("git")
-            .args(["config", "user.name", "Walkvibe Test"])
+            .args(["config", "user.name", "OnlyVibe Test"])
             .current_dir(&path)
             .output()
             .unwrap();
         Command::new("git")
-            .args(["config", "user.email", "test@walkvibe.local"])
+            .args(["config", "user.email", "test@onlyvibe.local"])
             .current_dir(&path)
             .output()
             .unwrap();
@@ -1021,9 +1021,9 @@ mod tests {
         fs::write(repo.join("b.rs"), "fn b() { user() }\n").unwrap();
         fs::write(repo.join("scratch.txt"), "mine\n").unwrap();
 
-        let trailer = "Walkvibe-Batch: 1111-2222";
+        let trailer = "OnlyVibe-Batch: 1111-2222";
         let hash =
-            commit_owned_paths(&repo, "walkvibe: test", trailer, &["a.rs".to_string()]).unwrap();
+            commit_owned_paths(&repo, "onlyvibe: test", trailer, &["a.rs".to_string()]).unwrap();
         let mut hashes = BTreeMap::new();
         hashes.insert("a.rs".to_string(), sha256_hex(b"fn a() { 1 }\n"));
         verify_source_commit(&repo, &hash, &parent, &["a.rs".to_string()], &hashes).unwrap();
@@ -1056,8 +1056,8 @@ mod tests {
     }
 
     fn configure_identity(repo: &Path) {
-        git_ok(repo, &["config", "user.name", "Walkvibe Test"]);
-        git_ok(repo, &["config", "user.email", "test@walkvibe.local"]);
+        git_ok(repo, &["config", "user.name", "OnlyVibe Test"]);
+        git_ok(repo, &["config", "user.email", "test@onlyvibe.local"]);
     }
 
     #[test]
@@ -1107,7 +1107,7 @@ mod tests {
         let git_config = dir.path().join("gitconfig");
         fs::write(
             &git_config,
-            "[user]\n\tname = Walkvibe Test\n\temail = test@walkvibe.local\n",
+            "[user]\n\tname = OnlyVibe Test\n\temail = test@onlyvibe.local\n",
         )
         .unwrap();
         let empty = dir.path().join("project");

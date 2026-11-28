@@ -553,7 +553,7 @@ pub fn retry_generation(
     Ok(())
 }
 
-/// Soft-continue after HEAD moved outside Walkvibe (idle + clean tree only). Repins the walk
+/// Soft-continue after HEAD moved outside OnlyVibe (idle + clean tree only). Repins the walk
 /// and kicks generation for the new snapshot.
 #[tauri::command]
 pub fn repin_coding_head(

@@ -15,7 +15,7 @@ import type {
 function ensureTauri(): void {
   if (!isTauri()) {
     throw new Error(
-      "Walkvibe must run inside the desktop app window. Use `npm run tauri dev` (not the browser).",
+      "OnlyVibe must run inside the desktop app window. Use `npm run tauri dev` (not the browser).",
     );
   }
 }

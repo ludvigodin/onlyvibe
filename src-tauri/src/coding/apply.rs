@@ -251,7 +251,7 @@ pub fn atomic_replace(target: &Path, bytes: &[u8]) -> AppResult<()> {
     let dir = target
         .parent()
         .ok_or_else(|| AppError::msg("target has no parent directory"))?;
-    let temp = dir.join(format!(".walkvibe-tmp-{}", uuid::Uuid::new_v4()));
+    let temp = dir.join(format!(".onlyvibe-tmp-{}", uuid::Uuid::new_v4()));
 
     let result = (|| -> AppResult<()> {
         let mut opts = fs::OpenOptions::new();
@@ -327,7 +327,7 @@ pub fn reconcile_applications(state: &AppState, walk_id: &str) -> AppResult<Opti
                     .map_err(|e| e.to_string())
             }
             Ok(_) => Err(format!(
-                "{} has unexpected contents; resolve it manually (Walkvibe kept your file untouched)",
+                "{} has unexpected contents; resolve it manually (OnlyVibe kept your file untouched)",
                 app.target_path
             )),
         };

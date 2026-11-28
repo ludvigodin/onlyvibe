@@ -75,13 +75,13 @@ pub fn check_workspace(
     let branch_ref = git::head_ref(root)?;
     if branch_ref != pinned_ref {
         return Err(AppError::UnsafeGitState(format!(
-            "branch changed outside Walkvibe (expected {pinned_ref}, found {branch_ref})"
+            "branch changed outside OnlyVibe (expected {pinned_ref}, found {branch_ref})"
         )));
     }
     let head = git::head_commit(root)?;
     if head != expected_head {
         return Err(AppError::UnsafeGitState(
-            "HEAD changed outside Walkvibe; reconcile manually".into(),
+            "HEAD changed outside OnlyVibe; reconcile manually".into(),
         ));
     }
     if let Some(op) = git::operation_in_progress(root)? {
@@ -93,7 +93,7 @@ pub fn check_workspace(
         // Content must still match the ledger hash below.
         if !entry.is_in_place_modification() || !ledger.contains_key(&entry.path) {
             return Err(AppError::UnsafeGitState(format!(
-                "unexpected change outside Walkvibe: {} ({}{})",
+                "unexpected change outside OnlyVibe: {} ({}{})",
                 entry.path, entry.x, entry.y
             )));
         }
@@ -103,7 +103,7 @@ pub fn check_workspace(
         let bytes = context::read_regular_file(root, path, context::MAX_FILE_BYTES * 2)?;
         if &git::sha256_hex(&bytes) != expected_hash {
             return Err(AppError::UnsafeGitState(format!(
-                "{path} was modified outside Walkvibe"
+                "{path} was modified outside OnlyVibe"
             )));
         }
     }
@@ -136,7 +136,7 @@ pub fn reconcile_on_resume(state: &AppState, walk_id: &str) -> AppResult<()> {
     state.with_repo_lock(&repo.path, || reconcile_walk(state, walk_id).map(|_| ()))
 }
 
-/// Soft-continue when HEAD moved outside Walkvibe and the working tree is clean on the pinned
+/// Soft-continue when HEAD moved outside OnlyVibe and the working tree is clean on the pinned
 /// branch. Repins `expected_head`, clears a clean-tree ledger, bumps revision, stales proposals.
 /// Callers that already hold the repo lock should use [`repin_to_current_head_locked`].
 pub fn repin_to_current_head(state: &AppState, walk_id: &str) -> AppResult<String> {
@@ -180,7 +180,7 @@ pub fn repin_to_current_head_locked(state: &AppState, walk_id: &str) -> AppResul
     let branch_ref = git::head_ref(&root)?;
     if branch_ref != pinned_ref {
         return Err(AppError::UnsafeGitState(format!(
-            "branch changed outside Walkvibe (expected {pinned_ref}, found {branch_ref}); leave walk and start a new one"
+            "branch changed outside OnlyVibe (expected {pinned_ref}, found {branch_ref}); leave walk and start a new one"
         )));
     }
     let head = git::head_commit(&root)?;

@@ -14,7 +14,7 @@ shift
 IDENTITY="$("$ROOT/scripts/macos-dev-signing-identity.sh")"
 # Identifier must stay stable so Keychain ACL matches across rebuilds.
 codesign --force --sign "$IDENTITY" \
-  --identifier com.walkvibe.desktop \
+  --identifier com.onlyvibe.desktop \
   --timestamp=none \
   "$BIN" >/dev/null
 

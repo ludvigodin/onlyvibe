@@ -17,7 +17,7 @@ pub enum AppError {
     NotFound(String),
     #[error("Action failed: {0}")]
     ActionFailed(String),
-    #[error("Walk {0} was created by an older text-collecting version of Walkvibe and can no longer be opened. Start a new coding walk.")]
+    #[error("Walk {0} was created by an older text-collecting version of OnlyVibe and can no longer be opened. Start a new coding walk.")]
     UnsupportedWalk(String),
 }
 

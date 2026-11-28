@@ -38,8 +38,8 @@ fn init_fixture_repo() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     git(p, &["init", "-b", "main"]);
-    git(p, &["config", "user.name", "Walkvibe Test"]);
-    git(p, &["config", "user.email", "test@walkvibe.local"]);
+    git(p, &["config", "user.name", "OnlyVibe Test"]);
+    git(p, &["config", "user.email", "test@onlyvibe.local"]);
     fs::create_dir_all(p.join("src")).unwrap();
     fs::write(p.join("src/a.rs"), "fn a() {}\n").unwrap();
     fs::write(p.join("src/b.ts"), "export const b = 1;\n").unwrap();
@@ -170,7 +170,7 @@ fn apply_writes_file_awards_once_and_leaves_head_unchanged() {
     assert_eq!(first.pending_count, Some(1));
 
     let content = fs::read_to_string(f.repo().join("src/a.rs")).unwrap();
-    assert!(content.starts_with("fn a() {}\n// walkvibe fixture edit r0"));
+    assert!(content.starts_with("fn a() {}\n// onlyvibe fixture edit r0"));
     assert_eq!(git(f.repo(), &["rev-parse", "HEAD"]), head_before);
     assert!(git(f.repo(), &["diff", "--cached", "--name-only"]).is_empty());
     assert_eq!(git(f.repo(), &["diff", "--name-only"]), "src/a.rs");
@@ -242,7 +242,7 @@ fn two_applies_and_commit_create_one_exact_commit_and_a_second_cycle_works() {
     files.sort();
     assert_eq!(files, vec!["src/a.rs", "src/b.ts"]);
     let message = git(f.repo(), &["log", "-1", "--format=%B"]);
-    assert!(message.contains("Walkvibe-Batch: "));
+    assert!(message.contains("OnlyVibe-Batch: "));
     assert!(git(f.repo(), &["status", "--porcelain"]).is_empty());
     assert!(!f.repo().join(".walkvibe").exists());
     assert_eq!(f.walk().expected_head.as_deref(), Some(hash1.as_str()));
@@ -292,7 +292,7 @@ fn commit_blocks_when_unowned_changes_exist() {
 
 #[test]
 fn staged_ledger_owned_edit_is_still_committable() {
-    // IDEs often auto-stage; Walkvibe must treat ledger-owned `M ` like ` M`.
+    // IDEs often auto-stage; OnlyVibe must treat ledger-owned `M ` like ` M`.
     let f = setup();
     f.generate();
     assert!(f.apply("src/a.rs").success);
@@ -352,7 +352,7 @@ fn crash_after_write_finalizes_exactly_once_on_recovery() {
     );
     assert!(fs::read_to_string(f.repo().join("src/a.rs"))
         .unwrap()
-        .contains("walkvibe fixture edit"));
+        .contains("onlyvibe fixture edit"));
     assert_eq!(f.walk().score, 0); // not yet awarded
 
     assert_eq!(f.reconcile(), None);
@@ -615,12 +615,12 @@ fn bootstrap_then_enroll_registers_clean_checkout() {
         .output()
         .unwrap();
     std::process::Command::new("git")
-        .args(["config", "user.name", "Walkvibe Test"])
+        .args(["config", "user.name", "OnlyVibe Test"])
         .current_dir(dir.path())
         .output()
         .unwrap();
     std::process::Command::new("git")
-        .args(["config", "user.email", "test@walkvibe.local"])
+        .args(["config", "user.email", "test@onlyvibe.local"])
         .current_dir(dir.path())
         .output()
         .unwrap();
@@ -705,8 +705,8 @@ fn sync_head_auto_repins_when_folder_clean() {
 fn bootstrap_idea_txt_repo_generates_proposals() {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-b", "main"]);
-    git(dir.path(), &["config", "user.name", "Walkvibe Test"]);
-    git(dir.path(), &["config", "user.email", "test@walkvibe.local"]);
+    git(dir.path(), &["config", "user.name", "OnlyVibe Test"]);
+    git(dir.path(), &["config", "user.email", "test@onlyvibe.local"]);
     let path = dir.path().to_string_lossy().to_string();
     let (info, status) =
         repository::bootstrap_coding_repository(&path, "Build a notes app with tags").unwrap();

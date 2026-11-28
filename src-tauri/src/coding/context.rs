@@ -66,7 +66,7 @@ const DENIED_NAME_PARTS: &[&str] = &[
 ];
 
 /// Default-deny path policy. Dotfiles/dot-directories (`.env*`, `.git*`, `.github`, `.walkvibe`,
-/// ...), lockfiles, vendored/build output and secret-looking names are never included.
+/// `.onlyvibe`, ...), lockfiles, vendored/build output and secret-looking names are never included.
 pub fn is_path_allowed(path: &str) -> bool {
     if git::validate_rel_path(path).is_err() {
         return false;
@@ -290,6 +290,7 @@ mod tests {
         assert!(!is_path_allowed("src/.env.local"));
         assert!(!is_path_allowed(".git/config"));
         assert!(!is_path_allowed(".walkvibe/notes.txt"));
+        assert!(!is_path_allowed(".onlyvibe/notes.txt"));
         assert!(!is_path_allowed("package-lock.json"));
         assert!(!is_path_allowed("node_modules/x/index.js"));
         assert!(!is_path_allowed("config/secrets.rs"));

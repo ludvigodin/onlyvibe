@@ -182,7 +182,7 @@ export function StartScreen() {
       <main className="start-panel">
         {showProgress && (
           <header className="start-header">
-            <p className="eyebrow">Walkvibe</p>
+            <p className="eyebrow">OnlyVibe</p>
             <nav className="step-dots" aria-label="Setup progress">
               {STEPS.map((id, i) => (
                 <span
@@ -199,7 +199,7 @@ export function StartScreen() {
 
         {step === "welcome" && (
           <section className="step step-hero">
-            <h1>Walkvibe</h1>
+            <h1>OnlyVibe</h1>
             <p className="lede">
               Choose a project, set a goal, then walk into ideas to apply them. Commit
               when you&apos;re ready.
@@ -225,11 +225,11 @@ export function StartScreen() {
         {step === "bootstrap" && pendingPath && (
           <section className="step">
             <header className="start-header">
-              <p className="eyebrow">Walkvibe</p>
+              <p className="eyebrow">OnlyVibe</p>
             </header>
             <h1>What do you want to build?</h1>
             <p className="lede">
-              This folder is empty, so Walkvibe will create <code>idea.txt</code>, make
+              This folder is empty, so OnlyVibe will create <code>idea.txt</code>, make
               the first Git commit, then you can walk to grow it.
             </p>
 
@@ -271,7 +271,7 @@ export function StartScreen() {
           <section className="step">
             <h1>Your project</h1>
             <p className="lede">
-              Walkvibe will suggest small edits inside this folder. It needs a clean Git
+              OnlyVibe will suggest small edits inside this folder. It needs a clean Git
               checkout on a named branch.
             </p>
 
@@ -406,7 +406,7 @@ export function StartScreen() {
           <section className="step">
             <h1>A few permissions</h1>
             <p className="lede">
-              Turn these on so Walkvibe can suggest edits, apply them when you walk in,
+              Turn these on so OnlyVibe can suggest edits, apply them when you walk in,
               and commit when you choose.
             </p>
 

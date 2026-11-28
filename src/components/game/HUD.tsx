@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { useGameStore } from "../../stores/gameStore";
 
 function isHeadMovedMessage(text: string): boolean {
-  return text.includes("HEAD changed outside Walkvibe");
+  return text.includes("HEAD changed outside OnlyVibe");
 }
 
 function formatGenerationStatus(status: string): string {
@@ -15,7 +15,7 @@ function formatGenerationStatus(status: string): string {
   if (status.startsWith("error:")) {
     const detail = status.slice("error:".length).trim();
     if (isHeadMovedMessage(detail)) {
-      return "HEAD moved outside Walkvibe. Continue on the current commit if the tree is clean, or leave and start a new walk.";
+      return "HEAD moved outside OnlyVibe. Continue on the current commit if the tree is clean, or leave and start a new walk.";
     }
     if (detail.includes("Unsafe Git state") || detail.includes("unexpected change")) {
       return `Git blocked generation: ${detail}. Commit or restore local changes, then Retry.`;
@@ -63,7 +63,7 @@ export function HUD() {
   return (
     <div className="hud">
       <div className="hud-top">
-        <div className="hud-brand">Walkvibe</div>
+        <div className="hud-brand">OnlyVibe</div>
         <div className="hud-top-actions">
           <button
             type="button"

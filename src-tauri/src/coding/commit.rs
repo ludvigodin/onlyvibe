@@ -21,7 +21,7 @@ pub struct ExecuteActionResult {
     pub pending_count: Option<i64>,
 }
 
-pub const COMMIT_MESSAGE: &str = "walkvibe: apply proposed code changes";
+pub const COMMIT_MESSAGE: &str = "onlyvibe: apply proposed code changes";
 
 /// Test-only crash simulation points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub enum CommitFault {
 }
 
 pub fn trailer_for(batch_id: &str) -> String {
-    format!("Walkvibe-Batch: {batch_id}")
+    format!("OnlyVibe-Batch: {batch_id}")
 }
 
 pub fn execute_coding_commit(

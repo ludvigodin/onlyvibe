@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const KEYCHAIN_SERVICE: &str = "walkvibe";
+const KEYCHAIN_SERVICE: &str = "onlyvibe";
 const KEYCHAIN_ACCOUNT: &str = "openai_api_key";
 
 pub struct AppState {
@@ -15,7 +15,7 @@ pub struct AppState {
     pub openai_key: Mutex<Option<String>>,
     /// Whether the key is currently backed by the OS keychain (vs. session-only).
     pub openai_key_in_keychain: Mutex<bool>,
-    /// Use the OS keychain when available. Disabled by `WALKVIBE_DISABLE_KEYCHAIN` and in tests.
+    /// Use the OS keychain when available. Disabled by `ONLYVIBE_DISABLE_KEYCHAIN` and in tests.
     pub keychain_enabled: bool,
     /// Walk ids with a code-generation job in flight (coalesces duplicate requests).
     pub generation_inflight: Mutex<HashSet<String>>,
@@ -44,7 +44,7 @@ impl AppState {
             git_locks: Mutex::new(HashMap::new()),
             openai_key: Mutex::new(None),
             openai_key_in_keychain: Mutex::new(false),
-            keychain_enabled: std::env::var_os("WALKVIBE_DISABLE_KEYCHAIN").is_none(),
+            keychain_enabled: std::env::var_os("ONLYVIBE_DISABLE_KEYCHAIN").is_none(),
             generation_inflight: Mutex::new(HashSet::new()),
         })
     }
