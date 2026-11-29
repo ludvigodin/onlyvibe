@@ -1,6 +1,12 @@
-//! Collect-time council: one planner call (+ optional critic) → agreed plan on the board.
+//! Council Layer — decide and coordinate: plan, queue, path locks, verify/commit policy.
+//!
+//! Calls into Agents for implement/verify. Does not invent ambient recommendations (that is the
+//! recommender agent feeding the Vibe Layer).
 
-use super::llm;
+pub mod apply;
+pub mod commit;
+
+use crate::coding::agents::llm;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};

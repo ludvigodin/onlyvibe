@@ -1,9 +1,12 @@
-//! Recommender agent: proposes build tasks (no file writes).
+//! Recommender agent: proposes build tasks for the Vibe Layer (no file writes).
 
-use super::context;
-use super::diversity;
-use super::llm;
-use super::{check_workspace, load_walk_and_repo, GenerationOutcome, TARGET_READY_PROPOSALS};
+use super::{diversity, llm};
+use crate::coding::context;
+use crate::coding::council::apply::ADJACENT_HINT_FACT;
+use crate::coding::{
+    check_workspace, load_walk_and_repo, sync_head_if_clean, GenerationOutcome,
+    TARGET_READY_PROPOSALS,
+};
 use crate::error::{AppError, AppResult};
 use crate::git;
 use crate::persistence::CodeProposalRow;
@@ -102,7 +105,7 @@ pub fn run(state: &AppState, walk_id: &str, x: f64, z: f64, want: usize) -> AppR
     // Fix 7 success loop: prefer follow-ups near the last applied title+paths.
     {
         let db = state.db.lock();
-        if let Some(hint) = db.board_get_fact(walk_id, super::apply::ADJACENT_HINT_FACT)? {
+        if let Some(hint) = db.board_get_fact(walk_id, ADJACENT_HINT_FACT)? {
             let hint = hint.trim();
             if !hint.is_empty() {
                 let line = format!("Adjacent hint (prefer related follow-ups):\n{hint}");
@@ -119,7 +122,7 @@ pub fn run(state: &AppState, walk_id: &str, x: f64, z: f64, want: usize) -> AppR
     let affinity = neighbors.first().map(|(_, px, pz)| (*px, *pz));
 
     let ctx = state.with_repo_lock(&repo.path, || {
-        let walk = super::sync_head_if_clean(state, &walk)?;
+        let walk = sync_head_if_clean(state, &walk)?;
         let ledger = {
             let db = state.db.lock();
             db.applied_ledger(&walk.id)?
@@ -240,7 +243,7 @@ pub fn run(state: &AppState, walk_id: &str, x: f64, z: f64, want: usize) -> AppR
                 &walk.id,
                 "recommender",
                 "recommend",
-                &format!("Recommended: {}", row.title),
+                &row.title,
             );
         }
         if inserted >= want {

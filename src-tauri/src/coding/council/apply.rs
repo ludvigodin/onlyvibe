@@ -1,13 +1,13 @@
-//! Collect a recommendation: enqueue for agents → council → implement → ledger → optional commit.
+//! Collect a recommendation: enqueue → deliberate → agents implement/verify → ledger → optional commit.
 //!
 //! Walking into an idea always queues it. Up to [`MAX_COUNCILS`] jobs run at once; the rest wait
 //! in `queued` until a slot frees.
 
-use super::council::{self, MAX_COUNCILS};
 use super::commit;
-use super::implement;
-use super::verify::VerifyResult;
-use super::{check_workspace, load_walk_and_repo, reconcile_walk};
+use super::{deliberate, MAX_COUNCILS};
+use crate::coding::agents::implement;
+use crate::coding::agents::verify::{self, VerifyResult};
+use crate::coding::{check_workspace, load_walk_and_repo, reconcile_walk, sync_head_if_clean};
 use crate::error::{AppError, AppResult};
 use crate::persistence::{BoardTask, Database};
 use crate::state::{now_rfc3339, AppState};
@@ -380,7 +380,7 @@ fn run_claimed_pipeline(
             db.get_walk(walk_id)?
                 .ok_or_else(|| AppError::NotFound("walk not found".into()))?
         };
-        let walk = match super::sync_head_if_clean(state, &walk) {
+        let walk = match sync_head_if_clean(state, &walk) {
             Ok(w) => w,
             Err(e) => {
                 let db = state.db.lock();
@@ -413,7 +413,7 @@ fn run_claimed_pipeline(
             return Ok(fail(e.to_string()));
         }
 
-        let plan = match council::deliberate(
+        let plan = match deliberate(
             state,
             walk_id,
             &walk.seed,
@@ -465,7 +465,7 @@ fn run_claimed_pipeline(
             );
         }
 
-        let mut verified = match super::verify::run(state, walk_id, repo_path, &plan) {
+        let mut verified = match verify::run(state, walk_id, repo_path, &plan) {
             Ok(v) => v,
             Err(e) => {
                 let db = state.db.lock();
@@ -520,7 +520,7 @@ fn run_claimed_pipeline(
                     &format!("Rewrote changes for: {title} (verify retry)"),
                 );
             }
-            verified = match super::verify::run(state, walk_id, repo_path, &plan) {
+            verified = match verify::run(state, walk_id, repo_path, &plan) {
                 Ok(v) => v,
                 Err(e) => {
                     let db = state.db.lock();

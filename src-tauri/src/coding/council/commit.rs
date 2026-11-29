@@ -1,8 +1,8 @@
-//! Ledger-based source commit: freeze applied changes into a stable batch, path-limited Git
-//! commit, strict verification, then finalize (+100 once). Triggered by the council plan
-//! (`commit: true`) after a successful verify — there is no world Commit portal.
+//! Council accept → ledger-based source commit: freeze applied changes into a stable batch,
+//! path-limited Git commit, strict verification, then finalize (+100 once). Triggered when the
+//! agreed plan has `commit: true` after a successful verify — there is no world Commit portal.
 
-use super::{check_workspace, load_walk_and_repo, reconcile_walk};
+use crate::coding::{check_workspace, load_walk_and_repo, reconcile_walk, sync_head_if_clean};
 use crate::error::{AppError, AppResult};
 use crate::git;
 use crate::persistence::CodeCommitBatchRow;
@@ -102,7 +102,7 @@ fn commit_locked(
             "This walk is not authorized to commit".into(),
         );
     }
-    if let Err(e) = super::sync_head_if_clean(state, &walk) {
+    if let Err(e) = sync_head_if_clean(state, &walk) {
         return reply(false, None, e.to_string());
     }
     let (walk, ledger, locks, open) = {

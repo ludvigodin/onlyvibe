@@ -1,6 +1,6 @@
-//! End-to-end recommender → council → implement → commit tests (fixture agents).
+//! End-to-end Agents → Council → Agents → commit tests (fixture agents).
 
-use super::apply::apply_proposal;
+use super::council::apply::apply_proposal;
 use super::*;
 use serde_json;
 use crate::persistence::WalkRow;
@@ -293,8 +293,8 @@ fn lock_conflict_rejects_overlapping_paths() {
 
 #[test]
 fn failed_collect_discard_retry_and_recollect() {
+    use super::agents::implement::write_changes;
     use super::council::AgreedPlan;
-    use super::implement::write_changes;
     use super::recovery::{discard_failed_edits, retry_failed_proposal};
 
     let f = setup();
@@ -397,8 +397,8 @@ fn failed_collect_discard_retry_and_recollect() {
 
 #[test]
 fn verify_fail_records_board_fact_and_follow_up() {
+    use super::agents::verify;
     use super::council::AgreedPlan;
-    use super::verify;
 
     let f = setup();
     f.generate();

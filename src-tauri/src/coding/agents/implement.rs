@@ -1,8 +1,8 @@
-//! Implement an agreed plan: OpenCode CLI or fixture multi-file writes, then ledger finalize.
+//! Implement agent: OpenCode CLI or fixture multi-file writes, then ledger finalize.
 
-use super::context;
-use super::council::AgreedPlan;
 use super::llm;
+use crate::coding::context;
+use crate::coding::council::AgreedPlan;
 use crate::error::{AppError, AppResult};
 use crate::git;
 use crate::persistence::ApplyFinalized;

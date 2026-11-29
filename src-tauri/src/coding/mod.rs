@@ -1,19 +1,23 @@
-//! Walk-to-code core: recommender → council → implement → ledger commit.
+//! Walk-to-code core across three layers:
+//! Agents (recommend / implement / verify) → Vibe (UI collect) → Council (plan / schedule / commit).
 //!
 //! Lock order everywhere: repository lock first, then short SQLite transactions. The database
 //! mutex is never held across Git/file IO or network calls (except collect, which runs council
 //! under the repo lock for fixture/tests; OpenAI turns release briefly via board-only DB work).
 
-pub mod apply;
-pub mod commit;
-pub mod recovery;
+pub mod agents;
 pub mod context;
 pub mod council;
-pub mod diversity;
-pub mod implement;
-pub mod llm;
-pub mod recommender;
-pub mod verify;
+pub mod recovery;
+
+/// Compat: collect/apply entrypoints live under the Council Layer.
+pub use council::apply;
+/// Compat: commit acceptance lives under the Council Layer.
+pub use council::commit;
+/// Compat: agent modules were previously top-level under `coding`.
+#[allow(unused_imports)] // re-exported for stable call sites / tests
+pub use agents::{diversity, implement, llm, recommender, verify};
+
 #[cfg(test)]
 mod tests;
 
@@ -285,7 +289,7 @@ pub fn generate_if_needed(
             return Ok(GenerationOutcome::Skipped("enough ready"));
         }
         // No hard refill cooldown: the flow mote slows to match buffer/loading instead.
-        if !llm::fixture_agents() && state.get_openai_key().is_none() {
+        if !agents::llm::fixture_agents() && state.get_openai_key().is_none() {
             let _ = db.set_generation_status(walk_id, Some("needs_openai_key"));
             return Ok(GenerationOutcome::Skipped("needs key"));
         }
@@ -347,7 +351,7 @@ pub fn generate_with(
         return Ok(GenerationOutcome::Skipped("job not claimable"));
     };
 
-    let result = recommender::run(
+    let result = agents::recommender::run(
         state,
         walk_id,
         x,
@@ -387,14 +391,14 @@ pub struct OpenCodePreflight {
 }
 
 pub fn opencode_preflight() -> OpenCodePreflight {
-    if llm::fixture_agents() {
+    if agents::llm::fixture_agents() {
         return OpenCodePreflight {
             fixture_mode: true,
             available: true,
             path: None,
         };
     }
-    match implement::which_opencode() {
+    match agents::implement::which_opencode() {
         Some(path) => OpenCodePreflight {
             fixture_mode: false,
             available: true,
@@ -409,10 +413,10 @@ pub fn opencode_preflight() -> OpenCodePreflight {
 }
 
 pub fn note_missing_opencode(state: &AppState, walk_id: &str) {
-    if llm::fixture_agents() {
+    if agents::llm::fixture_agents() {
         return;
     }
-    if implement::which_opencode().is_some() {
+    if agents::implement::which_opencode().is_some() {
         return;
     }
     let db = state.db.lock();

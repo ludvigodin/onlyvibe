@@ -1,4 +1,4 @@
-//! Shared OpenAI chat helpers for recommender and council agents.
+//! Shared OpenAI chat helpers for Agents (recommender, implement) and Council planner/critic.
 
 use crate::error::{AppError, AppResult};
 use serde::Deserialize;

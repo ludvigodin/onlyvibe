@@ -14,6 +14,25 @@ OnlyVibe is **coding-only**. There is no text-collecting mode.
 
 Anything unexpected (HEAD or branch moved, files changed outside OnlyVibe, staged changes, an operation in progress) blocks generation, apply and commit instead of guessing; interrupted work is recovered or blocked on the next load.
 
+## Architecture
+
+OnlyVibe is three layers:
+
+- **Vibe Layer** — the game UI (`src/components/game/`): world, proposals, collect, HUD, board theater.
+- **Council Layer** — decide and coordinate (`src-tauri/src/coding/council/`): plan, queue, path locks, verify/commit policy.
+- **Agents Layer** — workers (`src-tauri/src/coding/agents/`): recommender, implement (OpenCode), verify.
+
+Ambient recommendations are an Agents role that fills the Vibe world; the Council does not invent those ideas — it turns a collect into a locked plan and schedules work.
+
+```mermaid
+flowchart LR
+  AgentsRec[Agents recommend] --> Vibe[Vibe Layer]
+  Vibe -->|collect| Council[Council Layer]
+  Council -->|schedule| AgentsDo[Agents implement and verify]
+  AgentsDo -->|results| Council
+  Council -->|commit and score| Vibe
+```
+
 ## What is sent to OpenAI
 
 Only tracked, regular, UTF-8 files with an allowlisted source extension are read, up to 12 files / 96 KiB per request. Dotfiles and dot-directories (`.env*`, `.git*`, `.walkvibe`, `.onlyvibe`), lockfiles, secret-like names, symlinks and large files are never read. A proposal replaces one existing file, is validated against the snapshot, and is stored outside the repository until you apply it.

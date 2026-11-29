@@ -1,9 +1,9 @@
-//! Run the enrolled project after implement so the council can confirm it works.
+//! Verify agent: run the enrolled project after implement so the Council can confirm it works.
 //!
 //! Commands are argv-only (no shell), cwd = repo root, timed out, with output posted
 //! to the walk board. Dangerous env vars are stripped.
 
-use super::council::AgreedPlan;
+use crate::coding::council::AgreedPlan;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use std::fs;
