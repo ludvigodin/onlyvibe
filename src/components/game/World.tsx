@@ -1,23 +1,43 @@
-import { Canvas } from "@react-three/fiber";
 import { useEffect, useRef } from "react";
-import * as THREE from "three";
 import { useGameStore } from "../../stores/gameStore";
 import { CodeProposalObjectView } from "./CodeProposalObject";
 import { CouncilBubbles } from "./CouncilBubbles";
-import { FlowCamera } from "./FlowCamera";
 import { FlowMote } from "./FlowMote";
-import { FluidOrb } from "./FluidOrb";
-import { CAM_HEIGHT, MARKER_Y, ZOOM_DEFAULT } from "./wordCloudMath";
+import { flowHub } from "./flowHub";
+import { mapZoom } from "./mapZoom";
+import {
+  WORLD_PX,
+  ZOOM_DEFAULT,
+  ZOOM_MAX,
+  ZOOM_MIN,
+} from "./wordCloudMath";
 
-function MapAtmosphere() {
+function FogPlaceholders({
+  center,
+  radius,
+}: {
+  center: [number, number, number];
+  radius: number;
+}) {
   return (
     <>
-      <color attach="background" args={["#ffffff"]} />
-      <ambientLight intensity={1} />
-      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.05, 0]}>
-        <planeGeometry args={[500, 500]} />
-        <meshBasicMaterial color="#ffffff" />
-      </mesh>
+      {[0, 1, 2].map((i) => {
+        const a = (i / 3) * Math.PI * 2 + 0.4;
+        const x = center[0] + Math.cos(a) * radius;
+        const z = center[2] + Math.sin(a) * radius;
+        return (
+          <div
+            key={i}
+            className="map-orb map-orb--fog"
+            style={{
+              left: x * WORLD_PX,
+              top: z * WORLD_PX,
+              animationDelay: `${i * -0.8}s`,
+            }}
+            aria-hidden
+          />
+        );
+      })}
     </>
   );
 }
@@ -74,7 +94,6 @@ function Scene() {
     }
 
     const state = useGameStore.getState();
-    // Wider than the stored brush so collect matches orbs that have slid toward you.
     const radius = Math.max(state.constants.interactionRadius, 2.6);
     const candidates: { id: string; dist: number }[] = [];
 
@@ -103,8 +122,6 @@ function Scene() {
 
   return (
     <>
-      <MapAtmosphere />
-      <FlowCamera target={position} />
       <FlowMote onMoved={onMoved} />
       <CouncilBubbles />
       {objects.map((obj) => {
@@ -127,72 +144,78 @@ function Scene() {
             object={obj}
             player={position}
             visibilityRadius={constants.visibilityRadius}
-            showPreview={dist <= previewRadius && dist > constants.interactionRadius}
+            showPreview={
+              dist <= previewRadius && dist > constants.interactionRadius
+            }
           />
         );
       })}
       {showGeneratingPlaceholders && (
-        <FogPlaceholders center={position} radius={constants.visibilityRadius * 0.85} />
+        <FogPlaceholders
+          center={position}
+          radius={constants.visibilityRadius * 0.85}
+        />
       )}
     </>
   );
 }
 
-function FogPlaceholders({
-  center,
-  radius,
-}: {
-  center: [number, number, number];
-  radius: number;
-}) {
-  const spots = [0, 1, 2].map((i) => {
-    const a = (i / 3) * Math.PI * 2 + 0.4;
-    return (
-      <group
-        key={i}
-        position={[
-          center[0] + Math.cos(a) * radius,
-          MARKER_Y,
-          center[2] + Math.sin(a) * radius,
-        ]}
-      >
-        <FluidOrb
-          color="#6a7580"
-          accent="#9aa3ab"
-          size={1.6}
-          opacity={0.65}
-          phase={i * 1.7}
-        />
-      </group>
-    );
-  });
-  return <>{spots}</>;
-}
-
 export function World() {
-  const start = useGameStore.getState().position;
+  const rootRef = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    mapZoom.value = ZOOM_DEFAULT;
+  }, []);
+
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY > 0 ? 0.94 : 1.06;
+      mapZoom.value = Math.min(
+        ZOOM_MAX,
+        Math.max(ZOOM_MIN, mapZoom.value * factor),
+      );
+    };
+
+    root.addEventListener("wheel", onWheel, { passive: false });
+    root.focus({ preventScroll: true });
+    return () => root.removeEventListener("wheel", onWheel);
+  }, []);
+
+  useEffect(() => {
+    let raf = 0;
+    const tick = () => {
+      raf = requestAnimationFrame(tick);
+      const map = mapRef.current;
+      if (!map) return;
+      const x = flowHub.ready
+        ? flowHub.x
+        : useGameStore.getState().position[0];
+      const z = flowHub.ready
+        ? flowHub.z
+        : useGameStore.getState().position[2];
+      const zoom = mapZoom.value;
+      map.style.transform = `translate(50vw, 50vh) scale(${zoom}) translate(${-x * WORLD_PX}px, ${-z * WORLD_PX}px)`;
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
   return (
-    <div className="world-root" tabIndex={0} role="application" aria-label="Map view">
-      <Canvas
-        orthographic
-        camera={{
-          zoom: ZOOM_DEFAULT,
-          near: 0.1,
-          far: 200,
-          position: [start[0], CAM_HEIGHT, start[2]],
-          up: [0, 0, -1],
-        }}
-        gl={{ antialias: true, toneMapping: THREE.ACESFilmicToneMapping }}
-        onCreated={({ gl, camera }) => {
-          gl.domElement.tabIndex = 0;
-          gl.domElement.style.outline = "none";
-          camera.up.set(0, 0, -1);
-          camera.lookAt(start[0], 0, start[2]);
-          gl.domElement.focus({ preventScroll: true });
-        }}
-      >
+    <div
+      ref={rootRef}
+      className="world-root"
+      tabIndex={0}
+      role="application"
+      aria-label="Map view"
+    >
+      <div ref={mapRef} className="world-map">
         <Scene />
-      </Canvas>
+      </div>
     </div>
   );
 }

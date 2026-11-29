@@ -1,4 +1,4 @@
-/** Shared hub pose written by FlowMote, read by FlowCamera each frame (no React lag). */
+/** Shared hub pose written by FlowMote, read by map camera / orbs each frame (no React lag). */
 export const flowHub = {
   x: 0,
   y: 0,

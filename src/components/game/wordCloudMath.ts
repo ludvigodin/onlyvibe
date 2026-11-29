@@ -1,10 +1,7 @@
-/** Orthographic camera height above the XZ plane. */
-export const CAM_HEIGHT = 28;
+/** Pixels per world unit on the map plane (before zoom scale). */
+export const WORLD_PX = 48;
 
-/** Default / clamp range for OrthographicCamera.zoom. */
-export const ZOOM_DEFAULT = 40;
-export const ZOOM_MIN = 26;
-export const ZOOM_MAX = 64;
-
-/** Flat marker height just above the ground plane. */
-export const MARKER_Y = 0.04;
+/** CSS map zoom scale clamps. */
+export const ZOOM_DEFAULT = 1;
+export const ZOOM_MIN = 0.65;
+export const ZOOM_MAX = 1.75;
