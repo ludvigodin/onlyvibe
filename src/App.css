@@ -441,42 +441,49 @@ code {
 
 .liquid-label {
   position: absolute;
-  max-width: 14rem;
-  padding: 0.15em;
-  color: #0a0e12;
-  font-weight: 650;
-  line-height: 1.2;
-  letter-spacing: -0.01em;
+  inset: 0 auto auto 0;
+  color: #142f30;
+  white-space: pre;
   text-align: center;
-  text-shadow:
-    0 0 3px #fff,
-    0 0 8px #fff,
-    0 1px 0 #fff;
-  will-change: transform, opacity;
 }
 
-.liquid-label-title {
-  white-space: pre-line;
-  font-size: clamp(0.8rem, 2vw, 1.05rem);
+.liquid-label[data-status="failed"] {
+  color: #582926;
 }
 
-.liquid-label-sub,
-.liquid-label-detail {
-  white-space: pre-line;
-  margin-top: 0.3em;
-  font-weight: 550;
-  font-size: clamp(0.62rem, 1.3vw, 0.78rem);
-  color: #1a2228;
+.liquid-label[data-status="stale"] {
+  color: #465253;
 }
 
-.liquid-label.is-failed .liquid-label-sub {
-  color: #9a1010;
+.liquid-label[data-selected] {
+  text-decoration: underline;
+  text-decoration-color: #397365;
+  text-underline-offset: 0.2em;
 }
 
-.liquid-label-detail {
-  color: #2a333c;
-  font-weight: 500;
-  font-size: clamp(0.56rem, 1.1vw, 0.7rem);
+.liquid-player-label {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  color: #124c43;
+  font:
+    650 9px / 1 system-ui,
+    sans-serif;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+
+.liquid-player-mark {
+  width: 13px;
+  height: 13px;
+  border: 1px solid #1a6458;
+  background: #d3f2de;
+  border-radius: 4px;
+  transform: rotate(45deg);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.44);
 }
 
 .liquid-council {
@@ -508,13 +515,13 @@ code {
 
 .liquid-chrome {
   position: absolute;
-  left: 0.75rem;
-  bottom: 4.5rem;
+  right: 1.15rem;
+  top: 4.25rem;
   z-index: 5;
   display: flex;
-  flex-direction: column;
   align-items: flex-start;
-  gap: 0.5rem;
+  justify-content: flex-end;
+  gap: 0.45rem;
   pointer-events: none;
 }
 
@@ -524,82 +531,159 @@ code {
 
 .liquid-nearby-toggle,
 .liquid-style-picker {
-  background: rgba(255, 255, 255, 0.9);
-  border: 1px solid rgba(10, 14, 18, 0.1);
-  border-radius: 0.4rem;
-  padding: 0.25rem 0.5rem;
-  font-size: 0.78rem;
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.15rem;
+  border: 1px solid rgba(46, 81, 67, 0.18);
+  border-radius: 999px;
+  padding: 0.35rem 0.75rem;
+  background: rgba(249, 251, 244, 0.88);
+  color: #244b40;
+  box-shadow:
+    inset 0 1px 0 #ffffffb0,
+    0 4px 12px #213f3210;
+  font-size: 0.83rem;
+  line-height: 1.15;
+}
+
+.liquid-nearby-toggle:hover,
+.liquid-nearby-toggle[aria-expanded="true"] {
+  background: #e0efe2;
 }
 
 .liquid-style-picker {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
+  gap: 0.45rem;
+}
+
+.liquid-style-picker span {
+  color: #536e61;
 }
 
 .liquid-style-picker select {
+  min-height: 1.35rem;
   border: none;
   background: transparent;
+  color: inherit;
   font: inherit;
+  font-weight: 650;
+  cursor: pointer;
 }
 
 .liquid-nearby-list {
+  position: absolute;
+  top: calc(100% + 0.5rem);
+  right: 0;
+  width: min(21rem, calc(100vw - 2.3rem));
+  max-height: min(54vh, 28rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  cursor: auto;
   list-style: none;
   margin: 0;
   padding: 0.35rem;
-  max-width: 16rem;
-  max-height: 12rem;
-  overflow: auto;
-  background: rgba(255, 255, 255, 0.94);
-  border: 1px solid rgba(10, 14, 18, 0.1);
-  border-radius: 0.45rem;
+  background: rgba(250, 252, 247, 0.98);
+  border: 1px solid #c0d0c4;
+  border-radius: 1rem;
+  box-shadow: 0 16px 32px -16px #1c3c343d;
+}
+
+.liquid-nearby-list > li + li {
+  border-top: 1px solid #e2e9e1;
 }
 
 .liquid-nearby-item {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 0.1rem;
+  display: grid;
+  justify-items: start;
+  gap: 0.15rem;
   width: 100%;
-  padding: 0.35rem 0.45rem;
+  padding: 0.65rem 0.75rem;
   border: none;
   background: transparent;
   text-align: left;
-  cursor: pointer;
-  border-radius: 0.3rem;
+  border-radius: 0.55rem;
 }
 
 .liquid-nearby-item:hover,
-.liquid-nearby-item.is-selected {
-  background: rgba(26, 111, 160, 0.12);
+.liquid-nearby-item[aria-expanded="true"] {
+  background: #e9f1e9;
 }
 
 .liquid-nearby-status {
-  font-size: 0.65rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.36rem;
+  font-size: 0.68rem;
+  font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: #5a6670;
+  letter-spacing: 0.08em;
+  color: #38624f;
+}
+
+.liquid-nearby-status::before {
+  content: "";
+  width: 0.36rem;
+  height: 0.36rem;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.liquid-nearby-status[data-status="failed"] {
+  color: #943e3a;
+}
+
+.liquid-nearby-status[data-status="stale"] {
+  color: #54605d;
 }
 
 .liquid-nearby-title {
-  font-size: 0.78rem;
-  font-weight: 600;
-  color: #0a0e12;
+  font-size: 0.98rem;
+  font-weight: 650;
+  line-height: 1.25;
+  color: #172e2b;
+  overflow-wrap: anywhere;
+}
+
+.liquid-nearby-detail {
+  padding: 0.2rem 0.75rem 0.75rem;
+  color: #43594f;
+  font-size: 0.9rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.liquid-nearby-detail p {
+  margin: 0.5rem 0;
+}
+
+.liquid-nearby-detail button {
+  margin-top: 0.35rem;
+  padding: 0.4rem 0.75rem;
+  font-size: 0.82rem;
 }
 
 .liquid-nearby-empty {
-  padding: 0.4rem;
-  font-size: 0.75rem;
-  color: #5a6670;
+  padding: 0.65rem 0.75rem;
+  font-size: 0.86rem;
+  color: #536e61;
 }
 
 .liquid-paused-badge {
-  padding: 0.3rem 0.55rem;
-  border-radius: 0.35rem;
-  background: rgba(10, 14, 18, 0.82);
-  color: #fff;
-  font-size: 0.75rem;
+  position: absolute;
+  top: calc(100% + 0.55rem);
+  right: 0;
+  width: max-content;
+  padding: 0.32rem 0.65rem;
+  border-radius: 999px;
+  background: #223e34;
+  color: #f4faf2;
+  font-size: 0.78rem;
   font-weight: 600;
+  pointer-events: none;
+}
+
+.liquid-chrome:has(.liquid-nearby-list) .liquid-paused-badge {
+  right: calc(min(21rem, 100vw - 2.3rem) + 0.5rem);
 }
 
 .hud {

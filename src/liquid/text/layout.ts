@@ -1,58 +1,105 @@
+/// <reference lib="es2022.intl" />
+
 import type { Vec2 } from "../sim/camera";
 
-const FONT_PX = 15;
-const LINE_HEIGHT = 1.4;
-const PREFERRED_WIDTH = 200;
-const PADDING = 24;
+export const PROPOSAL_FONT_FAMILY = "system-ui, sans-serif";
+export const PROPOSAL_FONT_SIZE = 16;
+export const PROPOSAL_FONT_WEIGHT = 600;
+export const PROPOSAL_LINE_HEIGHT = 21;
+const MAX_LINE_WIDTH = 208;
 
-/** Measure wrapped title into ellipse semi-axes (world units). */
-export function measureProposalAxes(text: string, worldPx = 48): Vec2 {
-  const lines = wrapByWidth(text, PREFERRED_WIDTH, FONT_PX);
-  const lineCount = Math.max(1, lines.length);
-  const maxLine = lines.reduce(
-    (m, l) => Math.max(m, measureWidth(l, FONT_PX)),
-    40,
-  );
-  const hx = (maxLine * 0.5 + PADDING) / worldPx;
-  const hy = (lineCount * FONT_PX * LINE_HEIGHT * 0.5 + PADDING) / worldPx;
-  // Ellipse covering rectangle corners: sqrt(2) * half-extents, plus margin
-  const margin = 1.15;
-  return {
-    x: Math.SQRT2 * hx * margin,
-    y: Math.SQRT2 * hy * margin,
-  };
-}
+export type ProposalLayout = {
+  lines: string[];
+  width: number;
+  height: number;
+  axes: Vec2;
+};
 
-function wrapByWidth(text: string, maxWidth: number, fontPx: number): string[] {
-  const words = text.replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
-  if (words.length === 0) return [];
-  const lines: string[] = [];
-  let cur = "";
-  for (const w of words) {
-    const next = cur ? `${cur} ${w}` : w;
-    if (measureWidth(next, fontPx) <= maxWidth || !cur) {
-      cur = next;
-    } else {
-      lines.push(cur);
-      cur = w;
+let context: CanvasRenderingContext2D | null | undefined;
+
+function measureWidth(text: string): number {
+  if (context === undefined && typeof document !== "undefined") {
+    context = document.createElement("canvas").getContext("2d");
+    if (context) {
+      context.font = `${PROPOSAL_FONT_WEIGHT} ${PROPOSAL_FONT_SIZE}px ${PROPOSAL_FONT_FAMILY}`;
     }
   }
-  if (cur) lines.push(cur);
-  // Soft-cap lines for readability
-  if (lines.length > 5) {
-    const head = lines.slice(0, 4);
-    head.push(lines.slice(4).join(" "));
-    return head;
+  return context?.measureText(text).width ?? Array.from(text).length * 9;
+}
+
+const graphemes =
+  typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+function wrapTitle(
+  words: string[],
+  maxWidth: number,
+  measure: (text: string) => number,
+): string[] {
+  const lines: string[] = [];
+  let line = "";
+
+  for (const word of words) {
+    const next = line ? `${line} ${word}` : word;
+    if (measure(next) <= maxWidth) {
+      line = next;
+      continue;
+    }
+
+    if (line) lines.push(line);
+    if (measure(word) <= maxWidth) {
+      line = word;
+      continue;
+    }
+
+    line = "";
+    // Paths, identifiers and unspaced sentences may need to wrap inside a word.
+    const segments = graphemes
+      ? Array.from(graphemes.segment(word), ({ segment }) => segment)
+      : Array.from(word);
+    for (const segment of segments) {
+      if (line && measure(line + segment) > maxWidth) {
+        lines.push(line);
+        line = "";
+      }
+      line += segment;
+    }
   }
+
+  if (line) lines.push(line);
   return lines;
 }
 
-function measureWidth(s: string, fontPx: number): number {
-  // Approximate without DOM: avg glyph ~0.55em for UI sans
-  return s.length * fontPx * 0.55;
-}
-
-export function wrapLabelLines(text: string, maxLines = 4): string {
-  const lines = wrapByWidth(text, PREFERRED_WIDTH, FONT_PX);
-  return lines.slice(0, maxLines).join("\n");
+export function layoutProposal(
+  text: string,
+  worldPx: number,
+  measure = measureWidth,
+): ProposalLayout {
+  const words = text.trim().split(/\s+/u).filter(Boolean);
+  let lines = wrapTitle(words, MAX_LINE_WIDTH, measure);
+  const widestWord = Math.ceil(Math.max(0, ...words.map(measure)));
+  if (lines.length > 1 && widestWord <= MAX_LINE_WIDTH) {
+    // Tighten the wrap without adding lines or splitting an intact word.
+    let low = Math.max(widestWord, Math.floor(MAX_LINE_WIDTH * 0.73));
+    let high = MAX_LINE_WIDTH;
+    while (low < high) {
+      const width = Math.floor((low + high) / 2);
+      const candidate = wrapTitle(words, width, measure);
+      if (candidate.length > lines.length) {
+        low = width + 1;
+      } else {
+        lines = candidate;
+        high = width;
+      }
+    }
+  }
+  const width = Math.ceil(Math.max(0, ...lines.map(measure)));
+  const height = lines.length * PROPOSAL_LINE_HEIGHT;
+  // Keep the text rectangle inside the curved shoulders, including while breathing.
+  const axes = {
+    x: Math.max(48, (width / 2 + 13) / 0.75) / worldPx,
+    y: Math.max(32, (height / 2 + 10) / 0.75) / worldPx,
+  };
+  return { lines, width, height, axes };
 }

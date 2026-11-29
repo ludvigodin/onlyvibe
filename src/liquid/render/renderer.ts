@@ -1,26 +1,50 @@
 import type { Camera } from "../sim/camera";
 import type { MotionConfig } from "../sim/config";
-import type { RenderBlob } from "../sim/types";
+import type { LiquidBlob } from "../sim/types";
 import type { StylePreset } from "../styles/presets";
 import { createProgram, tryCreateWebGL2 } from "./gl";
 import { FRAG_SRC, VERT_SRC } from "./shaders";
 
 const MAX_BLOBS = 48;
 
-export type LiquidRenderer = {
-  gl: WebGL2RenderingContext;
+type LiquidRenderer = {
   resize: (cssW: number, cssH: number, dpr: number) => void;
   draw: (
-    blobs: RenderBlob[],
+    blobs: LiquidBlob[],
     camera: Camera,
     style: StylePreset,
     time: number,
     config: MotionConfig,
-    reducedMotion: boolean,
   ) => void;
   dispose: () => void;
-  lost: boolean;
 };
+
+function createResources(gl: WebGL2RenderingContext) {
+  const program = createProgram(gl, VERT_SRC, FRAG_SRC);
+  const vao = gl.createVertexArray();
+  return {
+    program,
+    vao,
+    locs: {
+      resolution: gl.getUniformLocation(program, "uResolution"),
+      viewWorld: gl.getUniformLocation(program, "uViewWorld"),
+      camera: gl.getUniformLocation(program, "uCamera"),
+      time: gl.getUniformLocation(program, "uTime"),
+      blobCount: gl.getUniformLocation(program, "uBlobCount"),
+      styleMode: gl.getUniformLocation(program, "uStyleMode"),
+      styleColor: gl.getUniformLocation(program, "uStyleColor"),
+      glow: gl.getUniformLocation(program, "uGlow"),
+      roughness: gl.getUniformLocation(program, "uRoughness"),
+      metallic: gl.getUniformLocation(program, "uMetallic"),
+      opacity: gl.getUniformLocation(program, "uOpacity"),
+      refraction: gl.getUniformLocation(program, "uRefraction"),
+      depths: gl.getUniformLocation(program, "uDepths"),
+      posAxes: gl.getUniformLocation(program, "uBlobPosAxes[0]"),
+      orient: gl.getUniformLocation(program, "uBlobOrient[0]"),
+      color: gl.getUniformLocation(program, "uBlobColor[0]"),
+    },
+  };
+}
 
 export function createLiquidRenderer(
   canvas: HTMLCanvasElement,
@@ -28,156 +52,96 @@ export function createLiquidRenderer(
   const gl = tryCreateWebGL2(canvas);
   if (!gl) return null;
 
-  let program: WebGLProgram;
+  let resources: ReturnType<typeof createResources> | null;
   try {
-    program = createProgram(gl, VERT_SRC, FRAG_SRC);
-  } catch (e) {
-    console.error(e);
+    resources = createResources(gl);
+  } catch (error) {
+    console.error(error);
     return null;
   }
 
-  const vao = gl.createVertexArray();
-  gl.bindVertexArray(vao);
-
-  const locs = {
-    uResolution: gl.getUniformLocation(program, "uResolution"),
-    uCamera: gl.getUniformLocation(program, "uCamera"),
-    uZoom: gl.getUniformLocation(program, "uZoom"),
-    uWorldPx: gl.getUniformLocation(program, "uWorldPx"),
-    uTime: gl.getUniformLocation(program, "uTime"),
-    uBlobCount: gl.getUniformLocation(program, "uBlobCount"),
-    uStyleMode: gl.getUniformLocation(program, "uStyleMode"),
-    uStyleColor: gl.getUniformLocation(program, "uStyleColor"),
-    uGlow: gl.getUniformLocation(program, "uGlow"),
-    uRoughness: gl.getUniformLocation(program, "uRoughness"),
-    uMetallic: gl.getUniformLocation(program, "uMetallic"),
-    uOpacity: gl.getUniformLocation(program, "uOpacity"),
-    uRefraction: gl.getUniformLocation(program, "uRefraction"),
-    uDepths: gl.getUniformLocation(program, "uDepths"),
-    uReducedMotion: gl.getUniformLocation(program, "uReducedMotion"),
-    uBlobPosAxes: gl.getUniformLocation(program, "uBlobPosAxes"),
-    uBlobOrient: gl.getUniformLocation(program, "uBlobOrient"),
-    uBlobColor: gl.getUniformLocation(program, "uBlobColor"),
-  };
-
-  let lost = false;
-  const onLost = (e: Event) => {
-    e.preventDefault();
-    lost = true;
+  const posAxes = new Float32Array(MAX_BLOBS * 4);
+  const orient = new Float32Array(MAX_BLOBS * 4);
+  const color = new Float32Array(MAX_BLOBS * 4);
+  const onLost = (event: Event) => {
+    event.preventDefault();
+    resources = null;
   };
   const onRestored = () => {
-    lost = false;
     try {
-      program = createProgram(gl, VERT_SRC, FRAG_SRC);
-      gl.bindVertexArray(vao);
+      resources = createResources(gl);
       gl.viewport(0, 0, canvas.width, canvas.height);
-    } catch (err) {
-      console.error(err);
-      lost = true;
+    } catch (error) {
+      console.error(error);
     }
   };
-  canvas.addEventListener("webglcontextlost", onLost, false);
-  canvas.addEventListener("webglcontextrestored", onRestored, false);
-
-  let cssW = 1;
-  let cssH = 1;
+  canvas.addEventListener("webglcontextlost", onLost);
+  canvas.addEventListener("webglcontextrestored", onRestored);
 
   return {
-    gl,
-    get lost() {
-      return lost;
-    },
-    set lost(v: boolean) {
-      lost = v;
-    },
-    resize(w, h, dpr) {
-      cssW = Math.max(1, w);
-      cssH = Math.max(1, h);
-      const scale = Math.min(dpr, 2);
-      const bw = Math.max(1, Math.floor(cssW * scale));
-      const bh = Math.max(1, Math.floor(cssH * scale));
-      if (canvas.width !== bw || canvas.height !== bh) {
-        canvas.width = bw;
-        canvas.height = bh;
+    resize(width, height, dpr) {
+      const w = Math.max(1, Math.round(width * dpr));
+      const h = Math.max(1, Math.round(height * dpr));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
       }
-      canvas.style.width = `${cssW}px`;
-      canvas.style.height = `${cssH}px`;
-      gl.viewport(0, 0, bw, bh);
+      gl.viewport(0, 0, w, h);
     },
-    draw(blobs, camera, style, time, config, reducedMotion) {
-      if (lost || gl.isContextLost()) {
-        lost = true;
-        return;
-      }
-      // WebGL API — not a React hook (Biome matches the `use*` name).
-      // biome-ignore lint/correctness/useHookAtTopLevel: gl.useProgram
+    draw(blobs, camera, style, time, config) {
+      if (!resources || gl.isContextLost()) return;
+      const { program, vao, locs } = resources;
+      // biome-ignore lint/correctness/useHookAtTopLevel: WebGL API.
       gl.useProgram(program);
       gl.bindVertexArray(vao);
 
-      const resX = canvas.width;
-      const resY = canvas.height;
-      gl.uniform2f(locs.uResolution, resX, resY);
-      gl.uniform2f(locs.uCamera, camera.center.x, camera.center.y);
-      gl.uniform1f(locs.uZoom, camera.zoom);
-      gl.uniform1f(locs.uWorldPx, config.worldPx);
-      gl.uniform1f(locs.uTime, time);
-      gl.uniform1i(locs.uStyleMode, style.mode);
-      gl.uniform4f(
-        locs.uStyleColor,
-        style.baseColor[0],
-        style.baseColor[1],
-        style.baseColor[2],
-        style.baseColor[3],
+      const worldScale = config.worldPx * camera.zoom;
+      gl.uniform2f(locs.resolution, canvas.width, canvas.height);
+      gl.uniform2f(
+        locs.viewWorld,
+        camera.viewport.x / worldScale,
+        camera.viewport.y / worldScale,
       );
-      gl.uniform1f(locs.uGlow, style.glow);
-      gl.uniform1f(locs.uRoughness, style.roughness);
-      gl.uniform1f(locs.uMetallic, style.metallic);
-      gl.uniform1f(locs.uOpacity, style.opacity);
-      gl.uniform1f(locs.uRefraction, style.refraction);
-      gl.uniform3f(
-        locs.uDepths,
-        config.backgroundDepths[0],
-        config.backgroundDepths[1],
-        config.backgroundDepths[2],
-      );
-      gl.uniform1i(locs.uReducedMotion, reducedMotion ? 1 : 0);
+      gl.uniform2f(locs.camera, camera.center.x, camera.center.y);
+      gl.uniform1f(locs.time, time);
+      gl.uniform1i(locs.styleMode, style.mode);
+      const [r, g, b] = style.baseColor;
+      gl.uniform3f(locs.styleColor, r, g, b);
+      gl.uniform1f(locs.glow, style.glow);
+      gl.uniform1f(locs.roughness, style.roughness);
+      gl.uniform1f(locs.metallic, style.metallic);
+      gl.uniform1f(locs.opacity, style.opacity);
+      gl.uniform1f(locs.refraction, style.refraction);
+      gl.uniform3f(locs.depths, ...config.backgroundDepths);
 
       const count = Math.min(blobs.length, MAX_BLOBS);
-      gl.uniform1i(locs.uBlobCount, count);
-
-      const posAxes = new Float32Array(MAX_BLOBS * 4);
-      const orient = new Float32Array(MAX_BLOBS * 4);
-      const color = new Float32Array(MAX_BLOBS * 4);
+      gl.uniform1i(locs.blobCount, count);
       for (let i = 0; i < count; i++) {
-        const b = blobs[i];
-        const o = i * 4;
-        posAxes[o] = b.x;
-        posAxes[o + 1] = b.y;
-        posAxes[o + 2] = b.ax;
-        posAxes[o + 3] = b.ay;
-        const olen = Math.hypot(b.cos, b.sin) || 1;
-        orient[o] = b.cos / olen;
-        orient[o + 1] = b.sin / olen;
-        orient[o + 2] = b.kind;
-        orient[o + 3] = b.a;
-        color[o] = b.r;
-        color[o + 1] = b.g;
-        color[o + 2] = b.b;
-        color[o + 3] = b.a;
+        const blob = blobs[i];
+        const offset = i * 4;
+        posAxes[offset] = blob.position.x;
+        posAxes[offset + 1] = blob.position.y;
+        posAxes[offset + 2] = blob.axes.x;
+        posAxes[offset + 3] = blob.axes.y;
+        orient[offset] = blob.orient.x;
+        orient[offset + 1] = blob.orient.y;
+        orient[offset + 2] =
+          blob.kind === "proposal" ? 1 : blob.kind === "fog" ? 2 : 0;
+        orient[offset + 3] = blob.breathePhase;
+        color.set(blob.materialTint, offset);
       }
-      gl.uniform4fv(locs.uBlobPosAxes, posAxes);
-      gl.uniform4fv(locs.uBlobOrient, orient);
-      gl.uniform4fv(locs.uBlobColor, color);
-
-      gl.disable(gl.DEPTH_TEST);
-      gl.disable(gl.BLEND);
+      gl.uniform4fv(locs.posAxes, posAxes, 0, count * 4);
+      gl.uniform4fv(locs.orient, orient, 0, count * 4);
+      gl.uniform4fv(locs.color, color, 0, count * 4);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
     dispose() {
-      canvas.removeEventListener("webglcontextlost", onLost, false);
-      canvas.removeEventListener("webglcontextrestored", onRestored, false);
-      gl.deleteVertexArray(vao);
-      gl.deleteProgram(program);
+      canvas.removeEventListener("webglcontextlost", onLost);
+      canvas.removeEventListener("webglcontextrestored", onRestored);
+      if (resources) {
+        gl.deleteVertexArray(resources.vao);
+        gl.deleteProgram(resources.program);
+      }
     },
   };
 }

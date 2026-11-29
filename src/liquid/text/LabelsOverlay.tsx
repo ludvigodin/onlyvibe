@@ -1,79 +1,91 @@
-import { useMemo } from "react";
-import type { Camera } from "../sim/camera";
-import { worldToScreen } from "../sim/camera";
+import type { CSSProperties } from "react";
+import { type Camera, worldToScreen } from "../sim/camera";
 import type { LiquidBlob } from "../sim/types";
-import { wrapLabelLines } from "./layout";
+import {
+  PROPOSAL_FONT_FAMILY,
+  PROPOSAL_FONT_SIZE,
+  PROPOSAL_FONT_WEIGHT,
+  PROPOSAL_LINE_HEIGHT,
+} from "./layout";
+
+const labelFont = {
+  fontFamily: PROPOSAL_FONT_FAMILY,
+  fontSize: PROPOSAL_FONT_SIZE,
+  fontWeight: PROPOSAL_FONT_WEIGHT,
+  lineHeight: `${PROPOSAL_LINE_HEIGHT}px`,
+} satisfies CSSProperties;
 
 type Props = {
   blobs: LiquidBlob[];
   camera: Camera;
   worldPx: number;
-  playerPos: { x: number; y: number };
   inspectId: string | null;
-  interactionRadius: number;
 };
 
-export function LabelsOverlay({
-  blobs,
-  camera,
-  worldPx,
-  playerPos,
-  inspectId,
-  interactionRadius,
-}: Props) {
-  const items = useMemo(() => {
-    return blobs
-      .filter((b) => b.kind === "proposal" && b.phase.kind !== "consumed")
-      .map((b) => {
-        const screen = worldToScreen(camera, b.position, worldPx);
-        const dist = Math.hypot(
-          b.position.x - playerPos.x,
-          b.position.y - playerPos.y,
-        );
-        const opacity =
-          Math.min(1, Math.max(0, 1 - (dist - 16) / 4)) * b.materialTint[3];
-        const close = dist < Math.min(5.5, interactionRadius * 3);
-        const inspecting = inspectId === b.id;
-        const absorbing =
-          b.phase.kind === "absorbing" ? Math.min(1, b.phase.elapsed / 1.1) : 0;
-        return { b, screen, opacity, close, inspecting, absorbing, dist };
-      })
-      .filter((i) => i.opacity > 0.04);
-  }, [blobs, camera, worldPx, playerPos, inspectId, interactionRadius]);
+export function LabelsOverlay({ blobs, camera, worldPx, inspectId }: Props) {
+  const occupied: { x: number; y: number; w: number; h: number }[] = [];
+  // Keep the inspected or currently absorbing title readable in crowded areas.
+  const priority = (blob: LiquidBlob) => {
+    if (blob.phase.kind === "absorbing") return 2;
+    return blob.id === inspectId ? 1 : 0;
+  };
+  const proposals = blobs
+    .filter((blob) => blob.label && blob.phase.kind !== "consumed")
+    .sort((a, b) => priority(b) - priority(a));
 
   return (
     <div className="liquid-labels" aria-hidden>
-      {items.map(({ b, screen, opacity, close, inspecting, absorbing }) => {
-        const title = wrapLabelLines(b.title);
-        const showSub = close || inspecting || absorbing > 0.05;
-        // Slide toward center during absorption
-        const cx = camera.viewport.x * 0.5;
-        const cy = camera.viewport.y * 0.5;
-        const lx = screen.x + (cx - screen.x) * absorbing * 0.85;
-        const ly = screen.y + (cy - screen.y) * absorbing * 0.85;
-        const labelOpacity = opacity * (1 - absorbing * 0.85);
+      <span
+        className="liquid-player-label"
+        style={{ transform: `translate(-50%, -50%) scale(${camera.zoom})` }}
+      >
+        <span className="liquid-player-mark" />
+        You
+      </span>
+      {proposals.map((blob) => {
+        const label = blob.label;
+        if (!label) return null;
+
+        const { x, y } = worldToScreen(camera, blob.position, worldPx);
+        const phase = blob.phase;
+        const progress =
+          phase.kind === "absorbing" ? phase.elapsed / phase.duration : 0;
+        const opacity = 1 - Math.min(1, progress * 1.45);
+        if (opacity <= 0) return null;
+
+        const scale = camera.zoom * (1 - progress * 0.3);
+        const w = (label.width * 0.5 + 5) * scale;
+        const h = (label.height * 0.5 + 4) * scale;
+        if (
+          x + w < 0 ||
+          x - w > camera.viewport.x ||
+          y + h < 0 ||
+          y - h > camera.viewport.y ||
+          occupied.some(
+            (other) =>
+              Math.abs(other.x - x) < other.w + w &&
+              Math.abs(other.y - y) < other.h + h,
+          )
+        ) {
+          return null;
+        }
+        occupied.push({ x, y, w, h });
+
         return (
           <div
-            key={b.id}
-            className={`liquid-label${b.status === "failed" ? " is-failed" : ""}`}
+            key={blob.id}
+            className="liquid-label"
+            dir="auto"
+            data-status={blob.status}
+            data-selected={blob.id === inspectId || undefined}
             style={{
-              left: lx,
-              top: ly,
-              opacity: labelOpacity,
-              transform: `translate(-50%, -50%) scale(${1 - absorbing * 0.25})`,
+              ...labelFont,
+              width: label.width + 2,
+              opacity,
+              transform: `translate(${x}px, ${y}px) translate(-50%, -50%) scale(${scale})`,
             }}
           >
-            <div className="liquid-label-title">{title}</div>
-            {showSub && b.subtitle ? (
-              <div className="liquid-label-sub">
-                {wrapLabelLines(b.subtitle, 2)}
-              </div>
-            ) : null}
-            {inspecting && b.detail ? (
-              <div className="liquid-label-detail">
-                {wrapLabelLines(b.detail, 3)}
-              </div>
-            ) : null}
+            {label.lines.join("\n")}
           </div>
         );
       })}

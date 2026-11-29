@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { CodeProposalObject } from "../../types/game";
+import { layoutProposal } from "../text/layout";
 import { LiquidWorldSim } from "./world";
 
 function proposal(
@@ -108,6 +109,64 @@ function proposal(
   assert.ok(sim.player.position.x > x0);
   assert.equal(sim.camera.center.x, sim.player.position.x);
   assert.equal(sim.camera.center.y, sim.player.position.y);
+  sim.setZoom(1.5);
+  sim.step(1 / 60);
+  assert.equal(sim.getZoom(), 1.5);
+}
+
+{
+  const sim = new LiquidWorldSim(
+    800,
+    600,
+    { x: 0, y: 0 },
+    {
+      onMoved: () => {},
+      onCollect: () =>
+        assert.fail("A cancelled absorption should never collect"),
+      onWalkSpeed: () => {},
+    },
+  );
+  sim.sync({
+    proposals: [proposal("cancelled", 0.5, 0)],
+    visibilityRadius: 20,
+    interactionRadius: 1.6,
+    speed: 5.5,
+    targetReady: 10,
+    generationStatus: "ready",
+    mutating: false,
+    reducedMotion: false,
+    paused: false,
+  });
+  const playerMass = sim.player.mass;
+  const blob = sim.entities[0];
+  const blobMass = blob.mass;
+  const axes = { ...blob.baseAxes };
+
+  for (let i = 0; i < 12; i++) sim.step(1 / 60);
+  assert.equal(blob.phase.kind, "absorbing");
+  assert.ok(sim.player.mass > playerMass);
+
+  sim.cancelAbsorption();
+  for (let i = 0; i < 90; i++) sim.step(1 / 60);
+  assert.equal(blob.phase.kind, "free");
+  assert.deepEqual(blob.baseAxes, axes);
+  assert.equal(blob.mass, blobMass);
+  assert.ok(Math.abs(sim.player.mass - playerMass) < 1e-8);
+}
+
+{
+  const fullTitle = `Maintain the selected workspace across every refresh without losing ${"👨‍👩‍👧‍👦".repeat(26)} state.`;
+  const measure = (line: string) => Array.from(line).length * 10;
+  const layout = layoutProposal(fullTitle, 48, measure);
+  assert.ok(layout.lines.length > 4);
+  assert.equal(
+    layout.lines.join("").replace(/\s/g, ""),
+    fullTitle.replace(/\s/g, ""),
+  );
+  for (const line of layout.lines) {
+    assert.ok(measure(line) <= 208);
+    assert.ok(!line.startsWith("\u200d") && !line.endsWith("\u200d"));
+  }
 }
 
 console.log("world.test.ts ok");

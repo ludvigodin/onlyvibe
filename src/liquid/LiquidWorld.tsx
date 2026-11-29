@@ -26,17 +26,9 @@ import {
 import { STYLE_IDS, STYLE_PRESETS, type StyleId } from "./styles/presets";
 import { LabelsOverlay } from "./text/LabelsOverlay";
 
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true
-  );
-}
-
 export function LiquidWorld() {
   const rootRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const simRef = useRef<LiquidWorldSim | null>(null);
   const pointerRef = useRef<PointerTravelState>({
     wishScreen: { x: 0, y: 0 },
     active: false,
@@ -54,15 +46,13 @@ export function LiquidWorld() {
   const [labelState, setLabelState] = useState<{
     blobs: LiquidBlob[];
     camera: LiquidWorldSim["camera"] | null;
-    playerPos: { x: number; y: number };
-  }>({ blobs: [], camera: null, playerPos: { x: 0, y: 0 } });
+  }>({ blobs: [], camera: null });
   const [nearby, setNearby] = useState<LiquidBlob[]>([]);
   const [inspectId, setInspectId] = useState<string | null>(null);
   const [nearbyOpen, setNearbyOpen] = useState(false);
   const [styleId, setStyleIdState] = useState<StyleId>(() => getStyleId());
   const [simPaused, setSimPaused] = useState(false);
 
-  const interactionRadius = useGameStore((s) => s.constants.interactionRadius);
   const tryApplyProposal = useGameStore((s) => s.tryApplyProposal);
   const persistProgress = useGameStore((s) => s.persistProgress);
   const refreshChunks = useGameStore((s) => s.refreshChunks);
@@ -81,7 +71,6 @@ export function LiquidWorld() {
   const lastChunkRefresh = useRef(0);
   const lastSave = useRef(0);
   const triggered = useRef(new Set<string>());
-  const labelAccum = useRef(0);
 
   useEffect(() => bindFlowKeys(), []);
   useEffect(() => subscribeStyle(() => setStyleIdState(getStyleId())), []);
@@ -154,7 +143,6 @@ export function LiquidWorld() {
         onWalkSpeed: (speed) => hooksRef.current.setWalkSpeed(speed),
       },
     );
-    simRef.current = sim;
     sim.setZoom(mapZoom.value);
 
     flowHub.x = start[0];
@@ -166,7 +154,7 @@ export function LiquidWorld() {
     const resize = () => {
       const r = root.getBoundingClientRect();
       const d = Math.min(window.devicePixelRatio || 1, 2);
-      renderer.resize(r.width, r.height, d * fieldScale);
+      renderer.resize(r.width, r.height, Math.max(1, d * fieldScale));
       sim.resize(r.width, r.height);
     };
     resize();
@@ -192,7 +180,7 @@ export function LiquidWorld() {
       );
       sim.setZoom(mapZoom.value);
     };
-    root.addEventListener("wheel", onWheel, { passive: false });
+    canvas.addEventListener("wheel", onWheel, { passive: false });
     root.focus({ preventScroll: true });
 
     const onKey = (e: KeyboardEvent) => {
@@ -211,7 +199,11 @@ export function LiquidWorld() {
         sim.cancelAbsorption();
         setInspectId(null);
       }
-      if (e.code === "Space" && !e.repeat) {
+      if (
+        e.code === "Space" &&
+        !e.repeat &&
+        !(e.target instanceof HTMLButtonElement)
+      ) {
         e.preventDefault();
         setSimPaused((p) => !p);
       }
@@ -236,8 +228,12 @@ export function LiquidWorld() {
       }
     });
 
+    const motionPreference = window.matchMedia(
+      "(prefers-reduced-motion: reduce)",
+    );
     let raf = 0;
     let last = performance.now();
+    let lastNearbyUpdate = -Infinity;
 
     const tick = (now: number) => {
       raf = requestAnimationFrame(tick);
@@ -257,7 +253,7 @@ export function LiquidWorld() {
         targetReady: state.constants.targetReadyProposals ?? 10,
         generationStatus: state.generationStatus,
         mutating: state.mutating,
-        reducedMotion: prefersReducedMotion(),
+        reducedMotion: motionPreference.matches,
         paused: simPausedRef.current || state.codingPaused,
       });
 
@@ -291,28 +287,25 @@ export function LiquidWorld() {
       }
 
       const style = getActiveStyle(now);
-      const blobs = sim.getRenderBlobs(DEFAULT_MOTION.maxVisibleBlobs);
+      const blobs = sim.getVisibleBlobs(DEFAULT_MOTION.maxVisibleBlobs);
       renderer.draw(
         blobs,
         sim.camera,
         style,
-        sim.time,
+        motionPreference.matches ? 0 : sim.time,
         DEFAULT_MOTION,
-        prefersReducedMotion(),
       );
 
-      labelAccum.current += dt;
-      if (labelAccum.current >= 1 / 30) {
-        labelAccum.current = 0;
-        setLabelState({
-          blobs: [sim.player, ...sim.entities],
-          camera: {
-            center: { ...sim.camera.center },
-            viewport: { ...sim.camera.viewport },
-            zoom: sim.camera.zoom,
-          },
-          playerPos: { ...sim.player.position },
-        });
+      setLabelState({
+        blobs,
+        camera: {
+          center: { ...sim.camera.center },
+          viewport: { ...sim.camera.viewport },
+          zoom: sim.camera.zoom,
+        },
+      });
+      if (now - lastNearbyUpdate >= 120) {
+        lastNearbyUpdate = now;
         setNearby(sim.nearbyProposals(10));
       }
     };
@@ -322,11 +315,10 @@ export function LiquidWorld() {
       cancelAnimationFrame(raf);
       ro.disconnect();
       unPointer();
-      root.removeEventListener("wheel", onWheel);
+      canvas.removeEventListener("wheel", onWheel);
       window.removeEventListener("keydown", onKey, true);
       unsubStore();
       renderer.dispose();
-      simRef.current = null;
     };
   }, []);
 
@@ -336,6 +328,7 @@ export function LiquidWorld() {
       className="world-root liquid-world"
       role="application"
       aria-label="Liquid map view"
+      tabIndex={-1}
     >
       {unsupported ? (
         <div className="liquid-unsupported" role="alert">
@@ -351,9 +344,7 @@ export function LiquidWorld() {
           blobs={labelState.blobs}
           camera={labelState.camera}
           worldPx={DEFAULT_MOTION.worldPx}
-          playerPos={labelState.playerPos}
           inspectId={inspectId}
-          interactionRadius={interactionRadius}
         />
       )}
 
@@ -374,7 +365,7 @@ export function LiquidWorld() {
           onToggle={() => setNearbyOpen((v) => !v)}
         />
         <label className="liquid-style-picker">
-          <span className="liquid-style-label">Style</span>
+          <span>Material</span>
           <select
             value={styleId}
             onChange={(e) => setStyle(e.target.value as StyleId)}

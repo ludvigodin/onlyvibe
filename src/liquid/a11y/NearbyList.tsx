@@ -1,3 +1,4 @@
+import { useId } from "react";
 import type { LiquidBlob } from "../sim/types";
 
 type Props = {
@@ -17,40 +18,67 @@ export function NearbyList({
   open,
   onToggle,
 }: Props) {
+  const panelId = useId();
+
   return (
     <div className="liquid-nearby">
       <button
         type="button"
-        className="hud-link liquid-nearby-toggle"
+        className="liquid-nearby-toggle"
         aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
         onClick={onToggle}
       >
-        {open ? "Hide nearby" : "Nearby"}
+        Nearby proposals
       </button>
       {open && (
-        <ul className="liquid-nearby-list" aria-label="Nearby proposals">
+        <ul
+          id={panelId}
+          className="liquid-nearby-list"
+          aria-label="Nearby proposals"
+        >
           {items.length === 0 && (
             <li className="liquid-nearby-empty">No proposals nearby</li>
           )}
-          {items.map((b) => (
-            <li key={b.id}>
-              <button
-                type="button"
-                className={
-                  selectedId === b.id
-                    ? "liquid-nearby-item is-selected"
-                    : "liquid-nearby-item"
-                }
-                onClick={() => onSelect(selectedId === b.id ? null : b.id)}
-                onDoubleClick={() => {
-                  if (b.status === "ready" && b.objectId) onConfirm(b.id);
-                }}
-              >
-                <span className="liquid-nearby-status">{b.status}</span>
-                <span className="liquid-nearby-title">{b.title}</span>
-              </button>
-            </li>
-          ))}
+          {items.map((blob) => {
+            const selected = selectedId === blob.id;
+            const canApply =
+              blob.status === "ready" && blob.phase.kind === "free";
+            return (
+              <li key={blob.id}>
+                <button
+                  type="button"
+                  className="liquid-nearby-item"
+                  aria-expanded={selected}
+                  onClick={() => onSelect(selected ? null : blob.id)}
+                  onDoubleClick={() => {
+                    if (canApply) onConfirm(blob.id);
+                  }}
+                >
+                  <span
+                    className="liquid-nearby-status"
+                    data-status={blob.status}
+                  >
+                    {blob.status}
+                  </span>
+                  <span className="liquid-nearby-title">{blob.title}</span>
+                </button>
+                {selected && (
+                  <div className="liquid-nearby-detail">
+                    {blob.subtitle && <p>{blob.subtitle}</p>}
+                    {blob.detail && blob.detail !== blob.subtitle && (
+                      <p>{blob.detail}</p>
+                    )}
+                    {canApply && (
+                      <button type="button" onClick={() => onConfirm(blob.id)}>
+                        Apply proposal
+                      </button>
+                    )}
+                  </div>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>

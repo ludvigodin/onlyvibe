@@ -35,8 +35,8 @@ export const STYLE_PRESETS: Record<StyleId, StylePreset> = {
   },
   gradient: {
     id: "gradient",
-    label: "Gradient",
-    baseColor: [0.25, 0.45, 0.65, 1],
+    label: "Soft liquid",
+    baseColor: [0.3, 0.63, 0.52, 1],
     glow: 0.15,
     roughness: 0.6,
     metallic: 0,
@@ -101,12 +101,13 @@ const STORAGE_KEY = "onlyvibe.liquidStyle";
 
 export function loadStoredStyle(): StyleId {
   try {
-    const v = localStorage.getItem(STORAGE_KEY);
-    if (v && v in STYLE_PRESETS) return v as StyleId;
+    const stored = localStorage.getItem(STORAGE_KEY);
+    const style = STYLE_IDS.find((id) => id === stored);
+    if (style) return style;
   } catch {
     /* ignore */
   }
-  return "energy";
+  return "gradient";
 }
 
 export function storeStyle(id: StyleId) {

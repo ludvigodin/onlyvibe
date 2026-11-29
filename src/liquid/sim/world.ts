@@ -2,11 +2,7 @@ import { proposalStatusVisual } from "../../components/game/proposalStatusVisual
 import type { CodeProposalObject } from "../../types/game";
 import { layoutProposal } from "../text/layout";
 import { type Camera, createCamera, type Vec2 } from "./camera";
-import {
-  CONTACT_GAP,
-  DEFAULT_MOTION,
-  type MotionConfig,
-} from "./config";
+import { CONTACT_GAP, DEFAULT_MOTION, type MotionConfig } from "./config";
 import { clamp, expBlend, hexToRgba, phaseFromId, smoothstep } from "./math";
 import type { LiquidBlob, LiquidEvent } from "./types";
 
@@ -22,7 +18,8 @@ function surfaceRadius(blob: LiquidBlob, x: number, y: number): number {
   const u = ((x * cos + y * sin) / blob.axes.x) ** 2;
   const v = ((y * cos - x * sin) / blob.axes.y) ** 2;
   // Match the rounded proposal silhouette in the shader.
-  const distance = blob.kind === "proposal" ? 0.55 * (u + v) + 0.45 * Math.max(u, v) : u + v;
+  const distance =
+    blob.kind === "proposal" ? 0.3 * (u + v) + 0.7 * Math.hypot(u, v) : u + v;
   return 1 / Math.sqrt(distance);
 }
 
@@ -31,9 +28,11 @@ function surfaceGap(a: LiquidBlob, b: LiquidBlob): number {
   const dy = b.position.y - a.position.y;
   const distance = Math.hypot(dx, dy);
   if (distance < 1e-8) return -Math.min(a.axes.x, b.axes.x);
-  return distance
-    - surfaceRadius(a, dx / distance, dy / distance)
-    - surfaceRadius(b, dx / distance, dy / distance);
+  return (
+    distance -
+    surfaceRadius(a, dx / distance, dy / distance) -
+    surfaceRadius(b, dx / distance, dy / distance)
+  );
 }
 
 function targetPace(
@@ -422,16 +421,19 @@ export class LiquidWorldSim {
         this.beginAbsorb(entity);
         continue;
       }
-      const attraction = available && !this.reducedMotion
-        ? 1 - smoothstep(0, ATTRACTION_RANGE, gap)
-        : 0;
+      const attraction =
+        available && !this.reducedMotion
+          ? 1 - smoothstep(0, ATTRACTION_RANGE, gap)
+          : 0;
       const dx = this.player.position.x - entity.anchor.x;
       const dy = this.player.position.y - entity.anchor.y;
       const distance = Math.hypot(dx, dy) || 1;
       const offset = (attraction * ATTRACTION_DRIFT) / distance;
       const blend = expBlend(5, dt);
-      entity.position.x += (entity.anchor.x + dx * offset - entity.position.x) * blend;
-      entity.position.y += (entity.anchor.y + dy * offset - entity.position.y) * blend;
+      entity.position.x +=
+        (entity.anchor.x + dx * offset - entity.position.x) * blend;
+      entity.position.y +=
+        (entity.anchor.y + dy * offset - entity.position.y) * blend;
     }
   }
 
@@ -554,4 +556,3 @@ export class LiquidWorldSim {
 function lerpStretch(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
-

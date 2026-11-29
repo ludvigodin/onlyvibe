@@ -1,3 +1,4 @@
+import type { ProposalLayout } from "../text/layout";
 import type { Vec2 } from "./camera";
 
 type BlobId = string;
@@ -7,7 +8,9 @@ type BlobPhase =
   | {
       kind: "absorbing";
       elapsed: number;
+      duration: number;
       initialMass: number;
+      initialAxes: Vec2;
       cancelable: boolean;
     }
   | { kind: "consumed" };
@@ -18,6 +21,8 @@ export type LiquidBlob = {
   id: BlobId;
   kind: BlobKind;
   position: Vec2;
+  /** Server position that a free proposal drifts around. */
+  anchor?: Vec2;
   velocity: Vec2;
   mass: number;
   baseAxes: Vec2;
@@ -29,6 +34,7 @@ export type LiquidBlob = {
   phase: BlobPhase;
   materialTint: [number, number, number, number];
   breathePhase: number;
+  label?: ProposalLayout;
   /** Proposal label text (title). */
   title: string;
   subtitle: string;
