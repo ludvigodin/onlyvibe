@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef } from "react";
 import type { Group, Object3D } from "three";
 import type { BoardMessage } from "../../services/tauri";
 import { useGameStore } from "../../stores/gameStore";
+import { flowHub } from "./flowHub";
 
 const MAX_BUBBLES = 6;
 
@@ -26,6 +27,7 @@ function formatBubble(m: BoardMessage): string {
   return `${agent}: ${text}`.slice(0, 64);
 }
 
+/** Stack council chat above the org avatar on the map. */
 export function CouncilBubbles() {
   const group = useRef<Group>(null);
   const boardFeed = useGameStore((s) => s.boardFeed);
@@ -43,14 +45,15 @@ export function CouncilBubbles() {
     return () => window.clearInterval(id);
   }, [sessionId, refreshEpoch, feedPollEpoch, mutating, refreshBoardFeed]);
 
-  useFrame(({ clock, camera }) => {
+  useFrame(({ clock }) => {
     if (!group.current) return;
-    group.current.position.copy(camera.position);
-    group.current.quaternion.copy(camera.quaternion);
+    const x = flowHub.ready ? flowHub.x : position[0];
+    const z = flowHub.ready ? flowHub.z : position[2];
+    group.current.position.set(x, 0, z);
     const t = clock.elapsedTime;
     group.current.children.forEach((child: Object3D, i: number) => {
-      const bob = Math.sin(t * 1.3 + i * 0.7) * 0.03;
-      child.position.y = 0.48 + i * 0.22 + bob;
+      const bob = Math.sin(t * 1.3 + i * 0.7) * 0.04;
+      child.position.y = 1.1 + i * 0.32 + bob;
     });
   });
 
@@ -63,20 +66,20 @@ export function CouncilBubbles() {
   if (!mutating || !msgs.length) return null;
 
   return (
-    <group ref={group} position={position}>
+    <group ref={group} position={[position[0], 0, position[2]]}>
       {msgs.map((m, i) => {
-        const x = ((i % 2) * 2 - 1) * (0.85 + (i % 3) * 0.12);
-        const z = -2.1 - (i % 4) * 0.1;
+        const x = ((i % 2) * 2 - 1) * (0.55 + (i % 3) * 0.1);
+        const z = ((i % 3) - 1) * 0.35;
         return (
-          <Billboard key={m.id} follow position={[x, 0.48 + i * 0.22, z]}>
+          <Billboard key={m.id} follow position={[x, 1.1 + i * 0.32, z]}>
             <Text
-              fontSize={0.11}
-              color="#1a2228"
+              fontSize={0.34}
+              color="#0a0e12"
               anchorX="center"
               anchorY="middle"
-              maxWidth={4.2}
-              outlineWidth={0.008}
-              outlineColor="#f4f8fb"
+              maxWidth={5.5}
+              outlineWidth={0.022}
+              outlineColor="#ffffff"
             >
               {formatBubble(m)}
             </Text>

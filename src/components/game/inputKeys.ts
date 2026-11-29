@@ -6,8 +6,6 @@ let bound = false;
 let unbindFn: (() => void) | null = null;
 
 const STICK_DEADZONE = 0.18;
-const LOOK_YAW_SPEED = 2.6;
-const LOOK_PITCH_SPEED = 2.1;
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -35,12 +33,6 @@ function codeToAction(code: string): string | null {
     case "KeyD":
     case "ArrowRight":
       return "right";
-    case "Space":
-      return "up";
-    case "ControlLeft":
-    case "ControlRight":
-    case "KeyC":
-      return "down";
     default:
       return null;
   }
@@ -50,7 +42,6 @@ function onKeyDown(e: KeyboardEvent) {
   if (isTypingTarget(e.target)) return;
   const action = codeToAction(e.code);
   if (!action) return;
-  if (action === "up") e.preventDefault();
   pressed.add(action);
 }
 
@@ -95,13 +86,6 @@ export type FlowInput = {
   backward: number;
   left: number;
   right: number;
-  up: number;
-  down: number;
-};
-
-export type FlowLookDelta = {
-  yaw: number;
-  pitch: number;
 };
 
 function applyDeadzone(v: number, zone = STICK_DEADZONE): number {
@@ -129,15 +113,13 @@ function activePad(): Gamepad | null {
 }
 
 function readPadMove(pad: Gamepad): FlowInput {
-  // Standard mapping: left stick axes 0/1, d-pad 12–15, L2/R2 = 6/7, L1/R1 = 4/5
+  // Standard mapping: left stick axes 0/1, d-pad 12–15
   const lx = applyDeadzone(pad.axes[0] ?? 0);
   const ly = applyDeadzone(pad.axes[1] ?? 0);
   const dpadU = buttonValue(pad, 12);
   const dpadD = buttonValue(pad, 13);
   const dpadL = buttonValue(pad, 14);
   const dpadR = buttonValue(pad, 15);
-  const rise = Math.max(buttonValue(pad, 7), buttonValue(pad, 5)); // R2 / R1
-  const sink = Math.max(buttonValue(pad, 6), buttonValue(pad, 4)); // L2 / L1
 
   const forward = Math.max(0, -ly) + dpadU;
   const backward = Math.max(0, ly) + dpadD;
@@ -149,8 +131,6 @@ function readPadMove(pad: Gamepad): FlowInput {
     backward: Math.min(1, backward),
     left: Math.min(1, left),
     right: Math.min(1, right),
-    up: Math.min(1, rise),
-    down: Math.min(1, sink),
   };
 }
 
@@ -161,8 +141,6 @@ function mergeInput(keyboard: FlowInput, pad: FlowInput | null): FlowInput {
     backward: Math.max(keyboard.backward, pad.backward),
     left: Math.max(keyboard.left, pad.left),
     right: Math.max(keyboard.right, pad.right),
-    up: Math.max(keyboard.up, pad.up),
-    down: Math.max(keyboard.down, pad.down),
   };
 }
 
@@ -172,27 +150,9 @@ export function readFlowInput(): FlowInput {
     backward: pressed.has("backward") ? 1 : 0,
     left: pressed.has("left") ? 1 : 0,
     right: pressed.has("right") ? 1 : 0,
-    up: pressed.has("up") ? 1 : 0,
-    down: pressed.has("down") ? 1 : 0,
   };
   const pad = activePad();
   return mergeInput(keyboard, pad ? readPadMove(pad) : null);
-}
-
-/**
- * Right-stick look delta in radians for this frame.
- * Call from the camera loop with the frame `dt`.
- */
-export function readFlowLookDelta(dt: number): FlowLookDelta {
-  const pad = activePad();
-  if (!pad) return { yaw: 0, pitch: 0 };
-  // Standard mapping: right stick axes 2/3 (Y often inverted on pads — stick up = look up)
-  const rx = applyDeadzone(pad.axes[2] ?? 0);
-  const ry = applyDeadzone(pad.axes[3] ?? 0);
-  return {
-    yaw: -rx * LOOK_YAW_SPEED * dt,
-    pitch: -ry * LOOK_PITCH_SPEED * dt,
-  };
 }
 
 /** True when any gamepad is connected (for hints). */

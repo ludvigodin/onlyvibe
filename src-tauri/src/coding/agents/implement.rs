@@ -206,7 +206,10 @@ fn opencode_run(
     }
 }
 
-/// Resolve the OpenCode CLI binary (honors `ONLYVIBE_OPENCODE`, then PATH).
+/// Resolve the OpenCode CLI binary (`ONLYVIBE_OPENCODE`, then PATH, then well-known install dirs).
+///
+/// GUI / Tauri processes often inherit a slim PATH that omits `~/.opencode/bin`, so we also
+/// check the default OpenCode installer location.
 pub fn which_opencode() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ONLYVIBE_OPENCODE") {
         let pb = PathBuf::from(p);
@@ -214,7 +217,7 @@ pub fn which_opencode() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    which_opencode_on_path()
+    which_opencode_on_path().or_else(which_opencode_well_known)
 }
 
 #[cfg(windows)]
@@ -233,6 +236,25 @@ fn which_opencode_on_path() -> Option<PathBuf> {
         return None;
     }
     first_nonempty_path_line(&out.stdout)
+}
+
+fn which_opencode_well_known() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    #[cfg(windows)]
+    let candidates = [
+        home.join(".opencode").join("bin").join("opencode.exe"),
+        home.join(".opencode").join("bin").join("opencode"),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [home.join(".opencode").join("bin").join("opencode")];
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    None
 }
 
 fn first_nonempty_path_line(bytes: &[u8]) -> Option<PathBuf> {
@@ -270,6 +292,38 @@ mod tests {
         std::env::set_var("ONLYVIBE_OPENCODE", &bin);
         assert_eq!(which_opencode().as_deref(), Some(bin.as_path()));
         match prev {
+            Some(v) => std::env::set_var("ONLYVIBE_OPENCODE", v),
+            None => std::env::remove_var("ONLYVIBE_OPENCODE"),
+        }
+    }
+
+    #[test]
+    fn which_opencode_well_known_finds_home_install() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".opencode").join("bin").join("opencode");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        {
+            let mut f = fs::File::create(&bin).unwrap();
+            writeln!(f, "#!/bin/sh").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&bin, perms).unwrap();
+        }
+        let prev_home = std::env::var("HOME").ok();
+        let prev_override = std::env::var("ONLYVIBE_OPENCODE").ok();
+        std::env::remove_var("ONLYVIBE_OPENCODE");
+        std::env::set_var("HOME", home.path());
+        // PATH lookup may still find a real opencode; well-known must at least resolve.
+        assert_eq!(which_opencode_well_known().as_deref(), Some(bin.as_path()));
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match prev_override {
             Some(v) => std::env::set_var("ONLYVIBE_OPENCODE", v),
             None => std::env::remove_var("ONLYVIBE_OPENCODE"),
         }

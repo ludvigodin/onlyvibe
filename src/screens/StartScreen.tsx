@@ -360,9 +360,9 @@ export function StartScreen() {
             )}
             {openCodePreflight && !openCodePreflight.fixtureMode && !openCodePreflight.available && (
               <p className="banner-inline bad" role="alert">
-                Install the OpenCode CLI on your PATH, or set{" "}
-                <code>ONLYVIBE_OPENCODE</code> to its binary. Walking into ideas will fail
-                until OpenCode is available (unless you use{" "}
+                Install the OpenCode CLI (default <code>~/.opencode/bin</code>), put it on
+                PATH, or set <code>ONLYVIBE_OPENCODE</code> to its binary. Walking into ideas
+                will fail until OpenCode is available (unless you use{" "}
                 <code>ONLYVIBE_CODE_PROVIDER=fixture</code>).
               </p>
             )}

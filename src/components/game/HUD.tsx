@@ -155,7 +155,7 @@ function formatGenerationStatus(status: string): string {
     return "Connect an OpenAI key (Leave → Connect) to spawn ideas";
   }
   if (status === "needs_opencode") {
-    return "Install OpenCode CLI (Leave → setup) or set ONLYVIBE_OPENCODE";
+    return "Install OpenCode (~/.opencode/bin), Leave → setup, or set ONLYVIBE_OPENCODE";
   }
   if (status === "generating") return "Generating ideas…";
   if (status === "ready") return "Ideas ready";
@@ -413,7 +413,7 @@ export function HUD() {
       {hintVisible && (
         <div className="hud-corner hud-bottom-center">
           <div className="hud-hint">
-            WASD / left stick · drag / right stick · R2 rise · L2 sink · brush center
+            WASD / left stick · move into a fix to apply · scroll to zoom
           </div>
         </div>
       )}

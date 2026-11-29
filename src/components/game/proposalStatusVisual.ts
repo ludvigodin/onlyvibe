@@ -16,8 +16,8 @@ export function proposalStatusVisual(
   switch (status) {
     case "ready":
       return {
-        color: "#3d7ea6",
-        accent: "#9ec9e0",
+        color: "#1a6fa0",
+        accent: "#5eb0e0",
         label: "ready",
         bob: 0.09,
         spin: 0.15,
@@ -26,18 +26,18 @@ export function proposalStatusVisual(
       };
     case "queued":
       return {
-        color: "#4a6d8c",
-        accent: "#9eb6c9",
+        color: "#2f5a7a",
+        accent: "#6a9ab8",
         label: "queued",
         bob: 0.04,
         spin: 0.12,
-        opacity: 0.9,
+        opacity: 0.95,
         emissive: 0.14,
       };
     case "discussing":
       return {
-        color: "#6b4fa8",
-        accent: "#c9b8ec",
+        color: "#5a2f9e",
+        accent: "#a078e0",
         label: "discussing",
         bob: 0.06,
         spin: 0.28,
@@ -46,8 +46,8 @@ export function proposalStatusVisual(
       };
     case "implementing":
       return {
-        color: "#c47a28",
-        accent: "#f0c078",
+        color: "#c45e0a",
+        accent: "#f0a040",
         label: "implementing",
         bob: 0.05,
         spin: 0.4,
@@ -56,8 +56,8 @@ export function proposalStatusVisual(
       };
     case "applying":
       return {
-        color: "#b8862b",
-        accent: "#e8c878",
+        color: "#a87010",
+        accent: "#e0b040",
         label: "applying",
         bob: 0.04,
         spin: 0.22,
@@ -66,42 +66,42 @@ export function proposalStatusVisual(
       };
     case "failed":
       return {
-        color: "#a84848",
-        accent: "#e8a0a0",
+        color: "#b02020",
+        accent: "#e06060",
         label: "failed",
         bob: 0.01,
         spin: 0.05,
-        opacity: 0.72,
+        opacity: 0.95,
         emissive: 0.1,
       };
     case "done":
       return {
-        color: "#5a8a62",
-        accent: "#b0d8b8",
+        color: "#2a7a38",
+        accent: "#60c070",
         label: "done",
         bob: 0.03,
         spin: 0.08,
-        opacity: 0.85,
+        opacity: 0.95,
         emissive: 0.12,
       };
     case "stale":
       return {
-        color: "#7a868f",
-        accent: "#c5ccd1",
+        color: "#4a5560",
+        accent: "#8a96a0",
         label: "stale",
         bob: 0.02,
         spin: 0.05,
-        opacity: 0.55,
+        opacity: 0.75,
         emissive: 0.08,
       };
     default:
       return {
-        color: "#7a868f",
-        accent: "#c5ccd1",
+        color: "#4a5560",
+        accent: "#8a96a0",
         label: status,
         bob: 0.03,
         spin: 0.1,
-        opacity: 0.55,
+        opacity: 0.75,
         emissive: 0.08,
       };
   }

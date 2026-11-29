@@ -6,21 +6,18 @@ import { CodeProposalObjectView } from "./CodeProposalObject";
 import { CouncilBubbles } from "./CouncilBubbles";
 import { FlowCamera } from "./FlowCamera";
 import { FlowMote } from "./FlowMote";
-import { EYE_HEIGHT, wordWorldY } from "./wordCloudMath";
+import { FluidOrb } from "./FluidOrb";
+import { CAM_HEIGHT, MARKER_Y, ZOOM_DEFAULT } from "./wordCloudMath";
 
-function SoftSky() {
+function MapAtmosphere() {
   return (
     <>
-      <color attach="background" args={["#b9cfc0"]} />
-      <fog attach="fog" args={["#b9cfc0", 14, 28]} />
-      <hemisphereLight args={["#e8f0e4", "#6f8a68", 0.7]} />
-      <ambientLight intensity={0.45} />
-      <directionalLight
-        position={[12, 18, 8]}
-        intensity={0.85}
-        color="#fff4e0"
-      />
-      <directionalLight position={[-10, 6, -8]} intensity={0.2} color="#a8c4d8" />
+      <color attach="background" args={["#ffffff"]} />
+      <ambientLight intensity={1} />
+      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.05, 0]}>
+        <planeGeometry args={[500, 500]} />
+        <meshBasicMaterial color="#ffffff" />
+      </mesh>
     </>
   );
 }
@@ -64,7 +61,7 @@ function Scene() {
   }, [refreshChunks]);
 
   const onMoved = (pos: [number, number, number], distanceDelta: number) => {
-    setPosition(pos, distanceDelta);
+    setPosition([pos[0], 0, pos[2]], distanceDelta);
 
     const now = performance.now();
     if (now - lastChunkRefresh.current > 800) {
@@ -77,22 +74,16 @@ function Scene() {
     }
 
     const state = useGameStore.getState();
-    const radius = state.constants.interactionRadius;
+    // Wider than the stored brush so collect matches orbs that have slid toward you.
+    const radius = Math.max(state.constants.interactionRadius, 2.6);
     const candidates: { id: string; dist: number }[] = [];
 
-    const eyeY = pos[1] + EYE_HEIGHT;
     for (const obj of state.objects) {
       if (obj.type !== "proposal" || obj.status !== "ready") continue;
       const dx = obj.position[0] - pos[0];
       const dz = obj.position[2] - pos[2];
       const xz = Math.hypot(dx, dz);
-      // XZ-primary brush — vertical band can be taller than the eat radius.
       if (xz > radius) {
-        triggered.current.delete(obj.id);
-        continue;
-      }
-      const dy = Math.abs(wordWorldY(obj.id) - eyeY);
-      if (dy > radius * 2.2) {
         triggered.current.delete(obj.id);
         continue;
       }
@@ -112,7 +103,7 @@ function Scene() {
 
   return (
     <>
-      <SoftSky />
+      <MapAtmosphere />
       <FlowCamera target={position} />
       <FlowMote onMoved={onMoved} />
       <CouncilBubbles />
@@ -157,17 +148,22 @@ function FogPlaceholders({
   const spots = [0, 1, 2].map((i) => {
     const a = (i / 3) * Math.PI * 2 + 0.4;
     return (
-      <mesh
+      <group
         key={i}
         position={[
           center[0] + Math.cos(a) * radius,
-          center[1] + (i - 1) * 0.8,
+          MARKER_Y,
           center[2] + Math.sin(a) * radius,
         ]}
       >
-        <sphereGeometry args={[0.12, 8, 8]} />
-        <meshBasicMaterial color="#5a6b61" transparent opacity={0.25} />
-      </mesh>
+        <FluidOrb
+          color="#6a7580"
+          accent="#9aa3ab"
+          size={1.6}
+          opacity={0.65}
+          phase={i * 1.7}
+        />
+      </group>
     );
   });
   return <>{spots}</>;
@@ -176,19 +172,22 @@ function FogPlaceholders({
 export function World() {
   const start = useGameStore.getState().position;
   return (
-    <div className="world-root" tabIndex={0} role="application" aria-label="Walk view">
+    <div className="world-root" tabIndex={0} role="application" aria-label="Map view">
       <Canvas
+        orthographic
         camera={{
-          fov: 62,
+          zoom: ZOOM_DEFAULT,
           near: 0.1,
-          far: 120,
-          position: [start[0], start[1] + EYE_HEIGHT, start[2]],
+          far: 200,
+          position: [start[0], CAM_HEIGHT, start[2]],
+          up: [0, 0, -1],
         }}
         gl={{ antialias: true, toneMapping: THREE.ACESFilmicToneMapping }}
-        onCreated={({ gl }) => {
+        onCreated={({ gl, camera }) => {
           gl.domElement.tabIndex = 0;
           gl.domElement.style.outline = "none";
-          // Ensure the webview receives keys as soon as the walk mounts.
+          camera.up.set(0, 0, -1);
+          camera.lookAt(start[0], 0, start[2]);
           gl.domElement.focus({ preventScroll: true });
         }}
       >
