@@ -23,11 +23,7 @@ export function measureProposalAxes(text: string, worldPx = 48): Vec2 {
   };
 }
 
-export function wrapByWidth(
-  text: string,
-  maxWidth: number,
-  fontPx: number,
-): string[] {
+function wrapByWidth(text: string, maxWidth: number, fontPx: number): string[] {
   const words = text.replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
   if (words.length === 0) return [];
   const lines: string[] = [];

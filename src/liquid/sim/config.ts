@@ -36,7 +36,7 @@ export const DEFAULT_MOTION: MotionConfig = {
   deadZoneCss: 12,
   breathingAmplitude: 0.035,
   breathingFrequency: 0.3,
-  maxStretch: 1.25,
+  maxStretch: 1.16,
   attractionRange: 65 / WORLD_PX, // plan used world units; convert from ~65 CSS-ish
   attractionAccel: 100 / WORLD_PX,
   absorptionDurationMin: 0.8,
@@ -53,7 +53,4 @@ export const DEFAULT_MOTION: MotionConfig = {
   maxVisibleBlobs: 40,
 };
 
-/** Attraction range in world units (tuned for existing world scale). */
-export const ATTRACTION_RANGE_WORLD = 6.5;
-export const ATTRACTION_ACCEL_WORLD = 18;
 export const CONTACT_GAP = 0.15;

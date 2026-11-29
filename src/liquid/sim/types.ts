@@ -1,8 +1,8 @@
 import type { Vec2 } from "./camera";
 
-export type BlobId = string;
+type BlobId = string;
 
-export type BlobPhase =
+type BlobPhase =
   | { kind: "free" }
   | {
       kind: "absorbing";
@@ -12,7 +12,7 @@ export type BlobPhase =
     }
   | { kind: "consumed" };
 
-export type BlobKind = "player" | "proposal" | "fog";
+type BlobKind = "player" | "proposal" | "fog";
 
 export type LiquidBlob = {
   id: BlobId;
@@ -43,17 +43,3 @@ export type LiquidEvent =
   | { type: "AbsorptionCancelled"; id: BlobId }
   | { type: "StyleChanged"; styleId: string }
   | { type: "WorldReset" };
-
-export type RenderBlob = {
-  x: number;
-  y: number;
-  ax: number;
-  ay: number;
-  cos: number;
-  sin: number;
-  r: number;
-  g: number;
-  b: number;
-  a: number;
-  kind: number; // 0 player, 1 proposal, 2 fog
-};

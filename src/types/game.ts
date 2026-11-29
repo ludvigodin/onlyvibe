@@ -1,6 +1,6 @@
 export type Position = [number, number, number];
 
-export type BaseObject = {
+type BaseObject = {
   id: string;
   text: string;
   position: Position;
@@ -8,7 +8,7 @@ export type BaseObject = {
   relatedTo: string[];
 };
 
-export type ActionObject = BaseObject & {
+type ActionObject = BaseObject & {
   type: "action";
   icon: string;
   command: "commit";
@@ -41,7 +41,7 @@ export type CodeProposalObject = BaseObject & {
 
 export type WorldObject = ActionObject | CodeProposalObject;
 
-export type GitStatus = {
+type GitStatus = {
   available: boolean;
   version?: string | null;
   root?: string | null;
@@ -59,7 +59,7 @@ export type GitStatus = {
   message: string;
 };
 
-export type WalkSummary = {
+type WalkSummary = {
   id: string;
   seed: string;
   score: number;
@@ -158,26 +158,6 @@ export type ApplyProposalResult = {
   workspaceRevision?: number | null;
   commitHash?: string | null;
   queued?: boolean;
-};
-
-export type ProposalPreview = {
-  proposalId: string;
-  objectId: string;
-  title: string;
-  summary: string;
-  path: string;
-  status: string;
-  addedLines: number;
-  removedLines: number;
-  diff: string;
-};
-
-export type ExecuteActionResult = {
-  success: boolean;
-  commitHash?: string | null;
-  message: string;
-  score?: number | null;
-  pendingCount?: number | null;
 };
 
 export type CreateWalkOptions = {

@@ -155,14 +155,6 @@ export function readFlowInput(): FlowInput {
   return mergeInput(keyboard, pad ? readPadMove(pad) : null);
 }
 
-/** True when any gamepad is connected (for hints). */
-export function isGamepadConnected(): boolean {
-  return activePad() != null;
-}
-
-/** @deprecated Use readFlowInput — kept for any residual call sites. */
-export const readWalkInput = readFlowInput;
-
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
     unbindFn?.();

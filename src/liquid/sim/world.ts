@@ -1,36 +1,39 @@
 import { proposalStatusVisual } from "../../components/game/proposalStatusVisual";
 import type { CodeProposalObject } from "../../types/game";
-import { measureProposalAxes } from "../text/layout";
+import { layoutProposal } from "../text/layout";
 import { type Camera, createCamera, type Vec2 } from "./camera";
 import {
-  ATTRACTION_ACCEL_WORLD,
-  ATTRACTION_RANGE_WORLD,
   CONTACT_GAP,
   DEFAULT_MOTION,
   type MotionConfig,
 } from "./config";
 import { clamp, expBlend, hexToRgba, phaseFromId, smoothstep } from "./math";
-import type { LiquidBlob, LiquidEvent, RenderBlob } from "./types";
+import type { LiquidBlob, LiquidEvent } from "./types";
 
 const MIN_PACE = 0.6;
 const PACE_SMOOTH = 3.2;
 const PLAYER_BASE_MASS = Math.PI * 1.1 * 1.1;
 
-function ellipseSupport(axes: Vec2, dirX: number, dirY: number): number {
-  const len = Math.hypot(dirX, dirY);
-  if (len < 1e-8) return Math.max(axes.x, axes.y);
-  const nx = dirX / len;
-  const ny = dirY / len;
-  return Math.hypot(axes.x * nx, axes.y * ny);
+const ATTRACTION_RANGE = 2.2;
+const ATTRACTION_DRIFT = 0.38;
+
+function surfaceRadius(blob: LiquidBlob, x: number, y: number): number {
+  const { x: cos, y: sin } = blob.orient;
+  const u = ((x * cos + y * sin) / blob.axes.x) ** 2;
+  const v = ((y * cos - x * sin) / blob.axes.y) ** 2;
+  // Match the rounded proposal silhouette in the shader.
+  const distance = blob.kind === "proposal" ? 0.55 * (u + v) + 0.45 * Math.max(u, v) : u + v;
+  return 1 / Math.sqrt(distance);
 }
 
 function surfaceGap(a: LiquidBlob, b: LiquidBlob): number {
   const dx = b.position.x - a.position.x;
   const dy = b.position.y - a.position.y;
-  const dist = Math.hypot(dx, dy);
-  const ra = ellipseSupport(a.axes, dx, dy);
-  const rb = ellipseSupport(b.axes, -dx, -dy);
-  return dist - ra - rb;
+  const distance = Math.hypot(dx, dy);
+  if (distance < 1e-8) return -Math.min(a.axes.x, b.axes.x);
+  return distance
+    - surfaceRadius(a, dx / distance, dy / distance)
+    - surfaceRadius(b, dx / distance, dy / distance);
 }
 
 function targetPace(
@@ -88,10 +91,10 @@ export class LiquidWorldSim {
   wishVel: Vec2 = { x: 0, y: 0 };
   private absorbingId: string | null = null;
   private applied = new Set<string>();
+  private cancelledId: string | null = null;
   private lastSpeedReport = -1;
   private speedAccum = 0;
   private basePlayerAxes: Vec2 = { x: 1.1, y: 1.1 };
-  private lastOrient: Vec2 = { x: 1, y: 0 };
   private syncCtx: SyncContext | null = null;
   private fogIds = ["fog-0", "fog-1", "fog-2"];
 
@@ -105,7 +108,7 @@ export class LiquidWorldSim {
     this.config = { ...config };
     this.camera = createCamera(viewportW, viewportH, config.zoomDefault);
     this.camera.center = { ...start };
-    const tint = hexToRgba("#2a3a48");
+    const tint = hexToRgba("#168978");
     this.player = {
       id: "player",
       kind: "player",
@@ -147,7 +150,13 @@ export class LiquidWorldSim {
     if (!this.absorbingId) return;
     const ent = this.entities.find((e) => e.id === this.absorbingId);
     if (ent?.phase.kind !== "absorbing" || !ent.phase.cancelable) return;
+    this.player.mass -= ent.phase.initialMass - ent.mass;
+    this.updatePlayerSize();
+    ent.mass = ent.phase.initialMass;
+    ent.baseAxes = ent.phase.initialAxes;
     ent.phase = { kind: "free" };
+    this.updateBreathing(ent);
+    this.cancelledId = ent.id;
     this.events.push({ type: "AbsorptionCancelled", id: ent.id });
     this.absorbingId = null;
   }
@@ -161,7 +170,8 @@ export class LiquidWorldSim {
     const keep = new Set<string>();
 
     for (const p of ctx.proposals) {
-      if (!visibleStatuses.has(p.status)) continue;
+      if (p.status === "failed") this.applied.delete(p.id);
+      if (!visibleStatuses.has(p.status) || this.applied.has(p.id)) continue;
       const dx = p.position[0] - this.player.position.x;
       const dy = p.position[2] - this.player.position.y;
       if (Math.hypot(dx, dy) > ctx.visibilityRadius + 4) continue;
@@ -171,13 +181,19 @@ export class LiquidWorldSim {
       const visual = proposalStatusVisual(p.status);
       const tint = hexToRgba(visual.color);
       tint[3] = visual.opacity;
-      const axes = measureProposalAxes(p.text);
+      const label =
+        ent?.title === p.text && ent.label
+          ? ent.label
+          : layoutProposal(p.text, this.config.worldPx);
+      const { axes } = label;
 
       if (!ent) {
         ent = {
           id: p.id,
           kind: "proposal",
           position: { x: p.position[0], y: p.position[2] },
+          anchor: { x: p.position[0], y: p.position[2] },
+          label,
           velocity: { x: 0, y: 0 },
           mass: Math.PI * axes.x * axes.y,
           baseAxes: { ...axes },
@@ -195,9 +211,15 @@ export class LiquidWorldSim {
         };
         this.entities.push(ent);
       } else if (ent.phase.kind === "free") {
-        ent.position.x = p.position[0];
-        ent.position.y = p.position[2];
-        ent.baseAxes = { ...axes };
+        const anchor = ent.anchor ?? ent.position;
+        ent.position.x += p.position[0] - anchor.x;
+        ent.position.y += p.position[2] - anchor.y;
+        ent.anchor = { x: p.position[0], y: p.position[2] };
+        if (ent.label !== label) {
+          ent.label = label;
+          ent.baseAxes = { ...axes };
+          ent.mass = Math.PI * axes.x * axes.y;
+        }
         ent.materialTint = tint;
         ent.title = p.text;
         ent.subtitle = p.summary || "";
@@ -274,20 +296,14 @@ export class LiquidWorldSim {
     }
     this.camera.center.x = this.player.position.x;
     this.camera.center.y = this.player.position.y;
-    this.applyAdaptiveZoom();
   }
 
-  private applyAdaptiveZoom() {
-    const massScale = Math.sqrt(this.player.mass / PLAYER_BASE_MASS);
-    const target = clamp(
-      this.config.zoomDefault / Math.max(1, massScale * 0.35 + 0.65),
-      this.config.zoomMin,
-      this.config.zoomMax,
-    );
-    // Ease toward adaptive floor without fighting large manual zoom out.
-    if (this.camera.zoom > target) {
-      this.camera.zoom = lerpZoom(this.camera.zoom, target, 0.02);
-    }
+  private updatePlayerSize() {
+    const growth = 1 - Math.sqrt(PLAYER_BASE_MASS / this.player.mass);
+    const scale = 1 + 0.58 * Math.max(0, growth);
+    this.player.baseAxes.x = this.basePlayerAxes.x * scale;
+    this.player.baseAxes.y = this.basePlayerAxes.y * scale;
+    this.updateBreathing(this.player);
   }
 
   private fixedStep(dt: number) {
@@ -361,39 +377,20 @@ export class LiquidWorldSim {
     this.stepAttraction(dt);
     this.stepAbsorption(dt);
 
-    for (const e of this.entities) {
-      if (e.kind === "fog") {
-        this.updateBreathing(e);
-        continue;
-      }
-      if (e.phase.kind === "free") {
-        this.updateStretch(e, dt);
-        this.updateBreathing(e);
-      }
+    for (const entity of this.entities) {
+      if (entity.phase.kind === "free") this.updateBreathing(entity);
     }
   }
 
   private updateStretch(blob: LiquidBlob, dt: number) {
-    const sp = Math.hypot(blob.velocity.x, blob.velocity.y);
-    if (sp > 0.15) {
-      this.lastOrient = {
-        x: blob.velocity.x / sp,
-        y: blob.velocity.y / sp,
-      };
-      blob.orient = { ...this.lastOrient };
-      const target = lerpStretch(
-        1,
-        this.config.maxStretch,
-        clamp(sp / 4, 0, 1),
-      );
-      blob.stretch += (target - blob.stretch) * expBlend(8, dt);
-    } else {
-      blob.orient = { ...this.lastOrient };
-      blob.stretch += (1 - blob.stretch) * expBlend(6, dt);
+    const speed = Math.hypot(blob.velocity.x, blob.velocity.y);
+    const target = this.reducedMotion
+      ? 1
+      : lerpStretch(1, this.config.maxStretch, clamp(speed / 4, 0, 1));
+    if (speed > 0.15) {
+      blob.orient = { x: blob.velocity.x / speed, y: blob.velocity.y / speed };
     }
-    const s = blob.stretch;
-    blob.axes.x = blob.baseAxes.x * s;
-    blob.axes.y = blob.baseAxes.y / s;
+    blob.stretch += (target - blob.stretch) * expBlend(7, dt);
   }
 
   private updateBreathing(blob: LiquidBlob) {
@@ -411,126 +408,87 @@ export class LiquidWorldSim {
   }
 
   private stepAttraction(dt: number) {
-    if (this.absorbingId) return;
-    const range = ATTRACTION_RANGE_WORLD;
-    for (const e of this.entities) {
-      if (e.kind !== "proposal" || e.phase.kind !== "free") continue;
-      if (e.status !== "ready") continue;
-      const gap = surfaceGap(this.player, e);
-      if (gap > range) continue;
-      const t = 1 - clamp(Math.max(0, gap) / range, 0, 1);
-      const dx = this.player.position.x - e.position.x;
-      const dy = this.player.position.y - e.position.y;
-      const d = Math.hypot(dx, dy) || 1;
-      if (gap > CONTACT_GAP) {
-        const force = t * t * ATTRACTION_ACCEL_WORLD;
-        e.velocity.x += (dx / d) * force * dt;
-        e.velocity.y += (dy / d) * force * dt;
-        const v = Math.hypot(e.velocity.x, e.velocity.y);
-        if (v > 8) {
-          e.velocity.x *= 8 / v;
-          e.velocity.y *= 8 / v;
-        }
-        e.position.x += e.velocity.x * dt;
-        e.position.y += e.velocity.y * dt;
-        e.velocity.x *= Math.exp(-3 * dt);
-        e.velocity.y *= Math.exp(-3 * dt);
-        e.orient = { x: dx / d, y: dy / d };
-        e.stretch = lerpStretch(1, 1.15, t);
-      } else {
-        this.beginAbsorb(e);
-        break;
+    for (const entity of this.entities) {
+      if (!entity.anchor || entity.phase.kind !== "free") continue;
+      const gap = surfaceGap(this.player, entity);
+      if (this.cancelledId === entity.id && gap > ATTRACTION_RANGE) {
+        this.cancelledId = null;
       }
+      const available =
+        entity.status === "ready" &&
+        !this.absorbingId &&
+        this.cancelledId !== entity.id;
+      if (available && gap <= CONTACT_GAP) {
+        this.beginAbsorb(entity);
+        continue;
+      }
+      const attraction = available && !this.reducedMotion
+        ? 1 - smoothstep(0, ATTRACTION_RANGE, gap)
+        : 0;
+      const dx = this.player.position.x - entity.anchor.x;
+      const dy = this.player.position.y - entity.anchor.y;
+      const distance = Math.hypot(dx, dy) || 1;
+      const offset = (attraction * ATTRACTION_DRIFT) / distance;
+      const blend = expBlend(5, dt);
+      entity.position.x += (entity.anchor.x + dx * offset - entity.position.x) * blend;
+      entity.position.y += (entity.anchor.y + dy * offset - entity.position.y) * blend;
     }
   }
 
-  private beginAbsorb(e: LiquidBlob) {
-    if (this.absorbingId || !e.objectId) return;
-    if (this.applied.has(e.objectId)) return;
+  private beginAbsorb(entity: LiquidBlob) {
+    if (!entity.objectId || this.applied.has(entity.objectId)) return;
     const duration =
       this.config.absorptionDurationMin +
-      phaseFromId(e.id) *
+      phaseFromId(entity.id) *
         (this.config.absorptionDurationMax - this.config.absorptionDurationMin);
-    e.phase = {
+    entity.phase = {
       kind: "absorbing",
       elapsed: 0,
-      initialMass: e.mass,
+      duration,
+      initialMass: entity.mass,
+      initialAxes: { ...entity.baseAxes },
       cancelable: true,
     };
-    (e as LiquidBlob & { absorbDuration?: number }).absorbDuration = duration;
-    (
-      e as LiquidBlob & { absorbInitAxes?: { x: number; y: number } }
-    ).absorbInitAxes = { ...e.baseAxes };
-    (e as LiquidBlob & { prevTransferred?: number }).prevTransferred = 0;
-    this.absorbingId = e.id;
-    this.events.push({ type: "AbsorptionStarted", id: e.id });
+    this.absorbingId = entity.id;
+    this.events.push({ type: "AbsorptionStarted", id: entity.id });
   }
 
   private stepAbsorption(dt: number) {
     if (!this.absorbingId) return;
-    const e = this.entities.find((b) => b.id === this.absorbingId);
-    if (e?.phase.kind !== "absorbing") {
+    const entity = this.entities.find((blob) => blob.id === this.absorbingId);
+    if (entity?.phase.kind !== "absorbing") {
       this.absorbingId = null;
       return;
     }
-    const duration =
-      (e as LiquidBlob & { absorbDuration?: number }).absorbDuration ?? 1.1;
-    e.phase.elapsed += dt;
-    if (e.phase.elapsed >= this.config.absorbCancelWindow) {
-      e.phase.cancelable = false;
+
+    const phase = entity.phase;
+    phase.elapsed += dt;
+    phase.cancelable = phase.elapsed < this.config.absorbCancelWindow;
+    const progress = clamp(phase.elapsed / phase.duration, 0, 1);
+    const follow = expBlend(3 + 6 * progress, dt);
+    entity.position.x += (this.player.position.x - entity.position.x) * follow;
+    entity.position.y += (this.player.position.y - entity.position.y) * follow;
+
+    const remaining = 1 - smoothstep(0, 1, progress);
+    const mass = phase.initialMass * remaining;
+    this.player.mass += entity.mass - mass;
+    entity.mass = mass;
+    const scale = Math.sqrt(Math.max(0.01, remaining));
+    entity.baseAxes.x = phase.initialAxes.x * scale;
+    entity.baseAxes.y = phase.initialAxes.y * scale;
+    this.updatePlayerSize();
+    this.updateBreathing(entity);
+
+    if (progress < 1) return;
+    const objectId = entity.objectId;
+    if (objectId && !this.applied.has(objectId)) {
+      this.applied.add(objectId);
+      this.events.push({ type: "ThoughtCollected", id: entity.id, objectId });
+      this.hooks.onCollect(objectId);
     }
-
-    // Pull toward player
-    const dx = this.player.position.x - e.position.x;
-    const dy = this.player.position.y - e.position.y;
-    e.position.x += dx * Math.min(1, 8 * dt);
-    e.position.y += dy * Math.min(1, 8 * dt);
-
-    const u = clamp(e.phase.elapsed / duration, 0, 1);
-    const transferred = e.phase.initialMass * smoothstep(0, 1, u);
-    const prevTransferred =
-      (e as LiquidBlob & { prevTransferred?: number }).prevTransferred ?? 0;
-    const delta = Math.max(0, transferred - prevTransferred);
-    (e as LiquidBlob & { prevTransferred?: number }).prevTransferred =
-      transferred;
-
-    e.mass = Math.max(1e-4, e.phase.initialMass - transferred);
-    this.player.mass += delta;
-
-    const remFrac = Math.max(0.01, e.mass / e.phase.initialMass);
-    const initAxes = (
-      e as LiquidBlob & { absorbInitAxes?: { x: number; y: number } }
-    ).absorbInitAxes ?? { ...e.baseAxes };
-    (
-      e as LiquidBlob & { absorbInitAxes?: { x: number; y: number } }
-    ).absorbInitAxes = initAxes;
-    const s = Math.sqrt(remFrac);
-    e.baseAxes.x = initAxes.x * s;
-    e.baseAxes.y = initAxes.y * s;
-
-    const pArea = this.player.mass / Math.PI;
-    const pAspect =
-      this.basePlayerAxes.x / Math.max(1e-4, this.basePlayerAxes.y);
-    this.player.baseAxes.x = Math.sqrt(pArea * pAspect);
-    this.player.baseAxes.y = Math.sqrt(pArea / pAspect);
-    this.updateBreathing(this.player);
-    this.updateBreathing(e);
-
-    if (u >= 1) {
-      const objectId = e.objectId;
-      if (objectId && !this.applied.has(objectId)) {
-        this.applied.add(objectId);
-        this.events.push({
-          type: "ThoughtCollected",
-          id: e.id,
-          objectId,
-        });
-        this.hooks.onCollect(objectId);
-      }
-      e.phase = { kind: "consumed" };
-      this.absorbingId = null;
-      this.entities = this.entities.filter((b) => b.id !== e.id);
-    }
+    entity.phase = { kind: "consumed" };
+    this.absorbingId = null;
+    this.entities = this.entities.filter((blob) => blob.id !== entity.id);
   }
 
   drainEvents(): LiquidEvent[] {
@@ -539,42 +497,26 @@ export class LiquidWorldSim {
     return out;
   }
 
-  getRenderBlobs(maxCount: number): RenderBlob[] {
-    const out: RenderBlob[] = [];
-    const push = (b: LiquidBlob) => {
-      if (out.length >= maxCount) return;
-      out.push({
-        x: b.position.x,
-        y: b.position.y,
-        ax: b.axes.x,
-        ay: b.axes.y,
-        cos: b.orient.x,
-        sin: b.orient.y,
-        r: b.materialTint[0],
-        g: b.materialTint[1],
-        b: b.materialTint[2],
-        a: b.materialTint[3],
-        kind: b.kind === "player" ? 0 : b.kind === "fog" ? 2 : 1,
-      });
-    };
-    push(this.player);
-    // Sort by distance for culling priority
-    const sorted = [...this.entities].sort((a, b) => {
-      const da = Math.hypot(
-        a.position.x - this.player.position.x,
-        a.position.y - this.player.position.y,
+  getVisibleBlobs(maxCount: number): LiquidBlob[] {
+    const { center, viewport, zoom } = this.camera;
+    const worldScale = this.config.worldPx * zoom;
+    const halfWidth = viewport.x / (worldScale * 2);
+    const halfHeight = viewport.y / (worldScale * 2);
+    const visible = this.entities
+      .filter((blob) => {
+        const reach = Math.max(blob.axes.x, blob.axes.y) * 1.7;
+        return (
+          blob.phase.kind !== "consumed" &&
+          Math.abs(blob.position.x - center.x) < halfWidth + reach &&
+          Math.abs(blob.position.y - center.y) < halfHeight + reach
+        );
+      })
+      .sort(
+        (a, b) =>
+          Math.hypot(a.position.x - center.x, a.position.y - center.y) -
+          Math.hypot(b.position.x - center.x, b.position.y - center.y),
       );
-      const db = Math.hypot(
-        b.position.x - this.player.position.x,
-        b.position.y - this.player.position.y,
-      );
-      return da - db;
-    });
-    for (const e of sorted) {
-      if (e.phase.kind === "consumed") continue;
-      push(e);
-    }
-    return out;
+    return [this.player, ...visible.slice(0, maxCount - 1)];
   }
 
   nearbyProposals(limit = 12): LiquidBlob[] {
@@ -599,6 +541,12 @@ export class LiquidWorldSim {
     this.player.velocity = { x: 0, y: 0 };
     this.camera.center = { ...p };
     this.absorbingId = null;
+    this.cancelledId = null;
+    this.applied.clear();
+    this.entities = [];
+    this.player.mass = PLAYER_BASE_MASS;
+    this.player.stretch = 1;
+    this.updatePlayerSize();
     this.events.push({ type: "WorldReset" });
   }
 }
@@ -607,6 +555,3 @@ function lerpStretch(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
-function lerpZoom(a: number, b: number, t: number): number {
-  return a + (b - a) * t;
-}

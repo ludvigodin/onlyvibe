@@ -1,0 +1,6 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": ["index.html", "src/**/*.test.ts"],
+  "project": ["src/**/*.{ts,tsx}"],
+  "ignoreDependencies": ["@tauri-apps/cli"]
+}

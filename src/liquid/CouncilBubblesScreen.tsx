@@ -29,15 +29,17 @@ export function CouncilBubblesScreen() {
   const mutating = useGameStore((s) => s.mutating);
   const refreshBoardFeed = useGameStore((s) => s.refreshBoardFeed);
   const sessionId = useGameStore((s) => s.sessionId);
-  const _refreshEpoch = useGameStore((s) => s.refreshEpoch);
-  const _feedPollEpoch = useGameStore((s) => s.feedPollEpoch);
+  const refreshEpoch = useGameStore((s) => s.refreshEpoch);
+  const feedPollEpoch = useGameStore((s) => s.feedPollEpoch);
 
+  // refreshEpoch / feedPollEpoch: restart polling when feed is invalidated.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: epoch triggers
   useEffect(() => {
     if (!sessionId || !mutating) return;
     void refreshBoardFeed();
     const id = window.setInterval(() => void refreshBoardFeed(), 800);
     return () => window.clearInterval(id);
-  }, [sessionId, mutating, refreshBoardFeed]);
+  }, [sessionId, mutating, refreshBoardFeed, refreshEpoch, feedPollEpoch]);
 
   const msgs = useMemo(() => {
     return boardFeed

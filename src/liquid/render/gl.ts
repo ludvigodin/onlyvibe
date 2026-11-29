@@ -1,4 +1,4 @@
-export function createShader(
+function createShader(
   gl: WebGL2RenderingContext,
   type: number,
   source: string,

@@ -4,11 +4,9 @@ import type {
   ApplyProposalResult,
   CreateWalkOptions,
   DiscardFailedResult,
-  GitStatus,
   NearbyWorld,
   OpenRepositoryResult,
   Position,
-  ProposalPreview,
   RetryFailedResult,
   WalkState,
 } from "../types/game";
@@ -126,12 +124,6 @@ export async function bootstrapCodingRepository(
   });
 }
 
-export async function getRepositoryStatus(
-  repositoryId: string,
-): Promise<GitStatus> {
-  return invoke<GitStatus>("get_repository_status", { repositoryId });
-}
-
 export async function createWalk(
   repositoryId: string,
   seed: string,
@@ -195,16 +187,6 @@ export async function discardFailedEdits(
 ): Promise<DiscardFailedResult> {
   return invoke<DiscardFailedResult>("discard_failed_edits", {
     args: { sessionId, objectId },
-  });
-}
-
-export async function getProposalPreview(
-  sessionId: string,
-  objectId: string,
-): Promise<ProposalPreview> {
-  return invoke<ProposalPreview>("get_proposal_preview", {
-    sessionId,
-    objectId,
   });
 }
 

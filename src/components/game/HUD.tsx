@@ -5,11 +5,13 @@ import type { CodeProposalObject, WorldObject } from "../../types/game";
 
 function useBoardFeed(limit: number) {
   const sessionId = useGameStore((s) => s.sessionId);
-  const _refreshEpoch = useGameStore((s) => s.refreshEpoch);
-  const _feedPollEpoch = useGameStore((s) => s.feedPollEpoch);
+  const refreshEpoch = useGameStore((s) => s.refreshEpoch);
+  const feedPollEpoch = useGameStore((s) => s.feedPollEpoch);
   const mutating = useGameStore((s) => s.mutating);
   const [msgs, setMsgs] = useState<BoardMessage[]>([]);
 
+  // refreshEpoch / feedPollEpoch: re-pull when store invalidates the feed.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: epoch triggers
   useEffect(() => {
     if (!sessionId) return;
     let cancelled = false;
@@ -25,7 +27,7 @@ function useBoardFeed(limit: number) {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [sessionId, mutating, limit]);
+  }, [sessionId, mutating, limit, refreshEpoch, feedPollEpoch]);
 
   return msgs;
 }
@@ -54,11 +56,12 @@ function DebugLogPanel({ onClose }: { onClose: () => void }) {
   const objects = useGameStore((s) => s.objects);
   const listRef = useRef<HTMLDivElement>(null);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new msgs
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, []);
+  }, [msgs.length]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
