@@ -37,9 +37,14 @@ fn line_count_bytes(bytes: &[u8]) -> i64 {
 }
 
 const PROPOSAL_COLUMNS: &str = "id, object_id, walk_id, base_revision, base_head, title, summary, \
-     model, context_digest, status, created_at, updated_at";
+     why, likely_paths_json, effort, model, context_digest, status, created_at, updated_at";
+
+fn parse_likely_paths_json(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
 
 fn proposal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeProposalRow> {
+    let likely_paths_json: String = row.get(8)?;
     Ok(CodeProposalRow {
         id: row.get(0)?,
         object_id: row.get(1)?,
@@ -48,11 +53,14 @@ fn proposal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeProposalRo
         base_head: row.get(4)?,
         title: row.get(5)?,
         summary: row.get(6)?,
-        model: row.get(7)?,
-        context_digest: row.get(8)?,
-        status: row.get(9)?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
+        why: row.get(7)?,
+        likely_paths: parse_likely_paths_json(&likely_paths_json),
+        effort: row.get(9)?,
+        model: row.get(10)?,
+        context_digest: row.get(11)?,
+        status: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
     })
 }
 
@@ -297,6 +305,106 @@ impl Database {
         Ok(out)
     }
 
+    /// Ready proposal titles nearest to `(x, z)`, for neighbor-conditioned generation.
+    pub fn ready_neighbor_titles(
+        &self,
+        walk_id: &str,
+        x: f64,
+        z: f64,
+        limit: usize,
+    ) -> AppResult<Vec<(String, f64, f64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.title, o.position_x, o.position_z
+             FROM code_proposals p
+             JOIN world_objects o ON o.id = p.object_id
+             WHERE p.walk_id=?1 AND p.status='ready' AND o.collected=0",
+        )?;
+        let rows = stmt.query_map(params![walk_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, f64>(2)?,
+            ))
+        })?;
+        let mut scored: Vec<(String, f64, f64, f64)> = Vec::new();
+        for r in rows {
+            let (title, px, pz) = r?;
+            let d = ((px - x).powi(2) + (pz - z).powi(2)).sqrt();
+            scored.push((title, px, pz, d));
+        }
+        scored.sort_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(scored
+            .into_iter()
+            .take(limit)
+            .map(|(t, px, pz, _)| (t, px, pz))
+            .collect())
+    }
+
+    /// Cull ready, uncollected proposals outside `radius` of `(x, z)` (deep fog). Returns how many
+    /// were marked stale. Never touches in-flight council work.
+    pub fn cull_far_ready_proposals(
+        &self,
+        walk_id: &str,
+        x: f64,
+        z: f64,
+        radius: f64,
+        now: &str,
+    ) -> AppResult<usize> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, o.position_x, o.position_z
+             FROM code_proposals p
+             JOIN world_objects o ON o.id = p.object_id
+             WHERE p.walk_id=?1 AND p.status='ready' AND o.collected=0",
+        )?;
+        let rows = stmt.query_map(params![walk_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, f64>(2)?,
+            ))
+        })?;
+        let mut far: Vec<String> = Vec::new();
+        for r in rows {
+            let (id, px, pz) = r?;
+            let d = ((px - x).powi(2) + (pz - z).powi(2)).sqrt();
+            if d > radius {
+                far.push(id);
+            }
+        }
+        let n = far.len();
+        for id in &far {
+            self.mark_proposal(id, "stale", now)?;
+        }
+        Ok(n)
+    }
+
+    /// Seconds since the most recent generation job update for this walk+revision (any state).
+    pub fn seconds_since_last_generation_activity(
+        &self,
+        walk_id: &str,
+        revision: i64,
+        now: &str,
+    ) -> AppResult<Option<i64>> {
+        let updated: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT updated_at FROM generation_jobs
+                 WHERE walk_id=?1 AND workspace_revision=?2
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![walk_id, revision],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(updated) = updated else {
+            return Ok(None);
+        };
+        let now_dt = chrono::DateTime::parse_from_rfc3339(now)
+            .map_err(|e| AppError::msg(e.to_string()))?;
+        let then = chrono::DateTime::parse_from_rfc3339(&updated)
+            .map_err(|e| AppError::msg(e.to_string()))?;
+        Ok(Some((now_dt - then).num_seconds()))
+    }
+
     /// Distinct target paths recorded for a proposal (application journal), oldest first.
     pub fn proposal_application_paths(&self, proposal_id: &str) -> AppResult<Vec<String>> {
         let mut stmt = self.conn.prepare(
@@ -328,12 +436,20 @@ impl Database {
     }
 
     /// Human-readable path label for previews and world metadata.
+    /// Prefer journaled apply paths, then agreed plan, then recommender `likely_paths`.
     pub fn resolve_proposal_path(&self, walk_id: &str, proposal_id: &str) -> AppResult<String> {
         let from_apps = self.proposal_application_paths(proposal_id)?;
         let paths = if !from_apps.is_empty() {
             from_apps
         } else {
-            self.proposal_paths_from_plan(walk_id, proposal_id)?
+            let from_plan = self.proposal_paths_from_plan(walk_id, proposal_id)?;
+            if !from_plan.is_empty() {
+                from_plan
+            } else if let Some(p) = self.get_proposal(proposal_id)? {
+                p.likely_paths
+            } else {
+                Vec::new()
+            }
         };
         Ok(format_proposal_path_label(&paths))
     }
@@ -364,7 +480,7 @@ impl Database {
     /// Preview metadata for recommendations still visible in the world.
     pub fn proposal_meta_for_walk(&self, walk_id: &str) -> AppResult<HashMap<String, ProposalMeta>> {
         let mut stmt = self.conn.prepare(
-            "SELECT object_id, id, summary, status FROM code_proposals
+            "SELECT object_id, id, summary, why, likely_paths_json, effort, status FROM code_proposals
              WHERE walk_id=?1 AND status IN ('ready','queued','discussing','implementing','failed')",
         )?;
         let rows = stmt.query_map(params![walk_id], |r| {
@@ -373,16 +489,20 @@ impl Database {
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })?;
         let mut out = HashMap::new();
         for r in rows {
-            let (object_id, proposal_id, summary, status) = r?;
+            let (object_id, proposal_id, summary, why, likely_paths_json, effort, status) = r?;
             let fail_reason = if status == "failed" {
                 self.board_get_fact(walk_id, &format!("fail:{proposal_id}"))?
             } else {
                 None
             };
+            let likely_paths = parse_likely_paths_json(&likely_paths_json);
             let path = self.resolve_proposal_path(walk_id, &proposal_id)?;
             let (added_lines, removed_lines) = self.proposal_line_delta(&proposal_id)?;
             out.insert(
@@ -391,6 +511,9 @@ impl Database {
                     proposal_id,
                     summary,
                     path,
+                    why,
+                    effort,
+                    likely_paths,
                     added_lines,
                     removed_lines,
                     fail_reason,
@@ -450,11 +573,13 @@ impl Database {
         if inserted == 0 {
             return Ok(false);
         }
+        let likely_paths_json = serde_json::to_string(&proposal.likely_paths)
+            .map_err(|e| AppError::msg(e.to_string()))?;
         tx.execute(
             "INSERT INTO code_proposals
              (id, object_id, walk_id, base_revision, base_head, title, summary,
-              model, context_digest, status, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+              why, likely_paths_json, effort, model, context_digest, status, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             params![
                 proposal.id,
                 proposal.object_id,
@@ -463,6 +588,9 @@ impl Database {
                 proposal.base_head,
                 proposal.title,
                 proposal.summary,
+                proposal.why,
+                likely_paths_json,
+                proposal.effort,
                 proposal.model,
                 proposal.context_digest,
                 proposal.status,
@@ -648,6 +776,146 @@ impl Database {
             )
             .optional()
             .map_err(AppError::from)
+    }
+
+    /// Bounded recent applied/committed proposal titles (+ short summary) for recommender memory.
+    pub fn walk_memory_recent_applied(
+        &self,
+        walk_id: &str,
+        limit: usize,
+    ) -> AppResult<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT p.title, p.summary, MAX(a.updated_at) AS u
+             FROM code_applications a
+             JOIN code_proposals p ON p.id = a.proposal_id
+             WHERE a.walk_id=?1 AND a.state IN ('applied','committed')
+             GROUP BY p.id
+             ORDER BY u DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![walk_id, limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (title, summary) = r?;
+            let title = title.trim();
+            if title.is_empty() {
+                continue;
+            }
+            let summary: String = summary
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(120)
+                .collect();
+            if summary.is_empty() {
+                out.push(title.to_string());
+            } else {
+                out.push(format!("{title} — {summary}"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stale (fog-culled / superseded) and failed proposal titles — closest states to
+    /// skipped / expired / cancelled. Bounded, newest first.
+    pub fn walk_memory_skipped_or_failed(
+        &self,
+        walk_id: &str,
+        limit: usize,
+    ) -> AppResult<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT title, status FROM code_proposals
+             WHERE walk_id=?1 AND status IN ('stale','failed')
+             ORDER BY updated_at DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![walk_id, limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (title, status) = r?;
+            let title = title.trim();
+            if title.is_empty() {
+                continue;
+            }
+            out.push(format!("{title} ({status})"));
+        }
+        Ok(out)
+    }
+
+    /// Failed verify / apply notes from board facts (`fail:` / `verify_fail:` + walk-level
+    /// `follow_up`), newest first. Bounded for recommender walk memory.
+    pub fn walk_memory_fail_notes(
+        &self,
+        walk_id: &str,
+        limit: usize,
+    ) -> AppResult<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT p.title, f.value, f.ts FROM board_facts f
+             JOIN code_proposals p
+               ON p.walk_id = f.walk_id
+              AND (f.key = 'fail:' || p.id OR f.key = 'verify_fail:' || p.id)
+             WHERE f.walk_id=?1
+             ORDER BY f.ts DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![walk_id, limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for r in rows {
+            let (title, reason) = r?;
+            let title = title.trim();
+            let reason: String = reason
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(160)
+                .collect();
+            if title.is_empty() || reason.is_empty() {
+                continue;
+            }
+            let line = format!("{title}: {reason}");
+            if seen.insert(line.clone()) {
+                out.push(line);
+            }
+            if out.len() >= limit {
+                break;
+            }
+        }
+        if out.len() < limit {
+            if let Some(follow) = self.board_get_fact(walk_id, "follow_up")? {
+                let follow: String = follow
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect();
+                if !follow.is_empty() && seen.insert(follow.clone()) {
+                    out.push(follow);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The write provably did not happen: drop the journal and make the proposal ready again.
@@ -1055,8 +1323,10 @@ impl Database {
                 id
             }
             Some(job) => {
+                let reclaim_done_job = job.state == "done" && reclaim_done;
                 let claimable = match job.state.as_str() {
-                    "done" => reclaim_done && job.attempts < max_attempts,
+                    // Endless fog refill: allow re-running a done job whenever the ring is under target.
+                    "done" => reclaim_done,
                     "running" => chrono::DateTime::parse_from_rfc3339(&job.updated_at)
                         .map(|t| (now_dt - t).num_seconds() >= stale_running_after_secs)
                         .unwrap_or(true),
@@ -1073,10 +1343,17 @@ impl Database {
                 if !claimable {
                     return Ok(None);
                 }
-                tx.execute(
-                    "UPDATE generation_jobs SET state='running', attempts=attempts+1, updated_at=?2 WHERE id=?1",
-                    params![job.id, now],
-                )?;
+                if reclaim_done_job {
+                    tx.execute(
+                        "UPDATE generation_jobs SET state='running', attempts=1, error_message=NULL, retry_after=NULL, updated_at=?2 WHERE id=?1",
+                        params![job.id, now],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE generation_jobs SET state='running', attempts=attempts+1, updated_at=?2 WHERE id=?1",
+                        params![job.id, now],
+                    )?;
+                }
                 job.id
             }
         };
@@ -1168,5 +1445,69 @@ mod proposal_preview_path_tests {
             .unwrap();
         let label = db.resolve_proposal_path("walk1", proposal_id).unwrap();
         assert_eq!(label, "src/api.rs, src/main.rs");
+    }
+
+    fn seed_proposal(db: &Database, id: &str, title: &str, status: &str) {
+        let now = "2026-01-01T00:00:00Z";
+        let object_id = format!("obj-{id}");
+        db.conn
+            .execute(
+                "INSERT OR IGNORE INTO world_chunks (id, walk_id, chunk_x, chunk_z, generated_at)
+                 VALUES ('c0','walk1',0,0,?1)",
+                params![now],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO world_objects
+                 (id, walk_id, chunk_id, object_type, text, points, position_x, position_y, position_z,
+                  related_to, icon, command, status, collected)
+                 VALUES (?1,'walk1','c0','proposal',?2,10,0,0,0,'[]',NULL,NULL,?3,0)",
+                params![object_id, title, status],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO code_proposals
+                 (id, object_id, walk_id, base_revision, base_head, title, summary,
+                  why, likely_paths_json, effort, model, context_digest, status, created_at, updated_at)
+                 VALUES (?1,?2,'walk1',0,?3,?4,'summary', '', '[]', '', 'test', 'd', ?5, ?6, ?6)",
+                params![id, object_id, "0".repeat(40), title, status, now],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn walk_memory_queries_applied_stale_failed_and_notes() {
+        let (_dir, db) = test_db();
+        seed_proposal(&db, "p-applied", "Applied nav", "done");
+        seed_proposal(&db, "p-stale", "Fog culled", "stale");
+        seed_proposal(&db, "p-failed", "Broken verify", "failed");
+
+        db.conn
+            .execute(
+                "INSERT INTO code_applications
+                 (id, proposal_id, walk_id, object_id, target_path, before_bytes, after_bytes,
+                  before_hash, after_hash, base_revision, state, points, batch_id, created_at, updated_at)
+                 VALUES ('a1','p-applied','walk1','obj-p-applied','src/a.rs',X'',X'',
+                         'h','h',0,'applied',0,NULL,'2026-01-01T00:00:01Z','2026-01-01T00:00:01Z')",
+                [],
+            )
+            .unwrap();
+        db.board_set_fact("walk1", "fail:p-failed", "cargo test failed", "system")
+            .unwrap();
+
+        let applied = db.walk_memory_recent_applied("walk1", 8).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(applied[0].starts_with("Applied nav"));
+
+        let skipped = db.walk_memory_skipped_or_failed("walk1", 8).unwrap();
+        assert!(skipped.iter().any(|t| t.contains("Fog culled") && t.contains("stale")));
+        assert!(skipped.iter().any(|t| t.contains("Broken verify") && t.contains("failed")));
+
+        let notes = db.walk_memory_fail_notes("walk1", 6).unwrap();
+        assert_eq!(notes, vec!["Broken verify: cargo test failed".to_string()]);
+
+        assert!(db.walk_memory_recent_applied("walk1", 0).unwrap().is_empty());
     }
 }

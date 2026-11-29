@@ -111,6 +111,12 @@ pub struct CodeProposalRow {
     pub base_head: String,
     pub title: String,
     pub summary: String,
+    /// Why this task now (optional; empty on older rows).
+    pub why: String,
+    /// Repo-relative paths the recommender expects to touch (validated, may be empty).
+    pub likely_paths: Vec<String>,
+    /// Relative size hint: `S`, `M`, or empty when unknown / older rows.
+    pub effort: String,
     pub model: String,
     pub context_digest: String,
     /// ready | discussing | implementing | done | applied | stale | failed
@@ -125,6 +131,9 @@ pub struct ProposalMeta {
     pub proposal_id: String,
     pub summary: String,
     pub path: String,
+    pub why: String,
+    pub effort: String,
+    pub likely_paths: Vec<String>,
     pub added_lines: i64,
     pub removed_lines: i64,
     pub fail_reason: Option<String>,

@@ -35,7 +35,8 @@ On macOS, `npm run tauri` signs each debug binary with a stable identity (your p
 
 Optional environment variables:
 
-- `ONLYVIBE_OPENAI_MODEL` — override the default OpenAI model.
+- `ONLYVIBE_OPENAI_MODEL` — override the strong/plan OpenAI model (default `gpt-4o`; used by council planner + critic).
+- `ONLYVIBE_OPENAI_RECOMMEND_MODEL` — override the recommender model (default `gpt-4o-mini`). Same API key as plan.
 - `ONLYVIBE_CODE_PROVIDER=fixture` — deterministic offline provider for demos and tests (no network, no OpenAI key, no OpenCode).
 - `ONLYVIBE_OPENCODE` — absolute path to the OpenCode binary when it is not on PATH.
 - `ONLYVIBE_DISABLE_KEYCHAIN` — keep the API key in memory only.

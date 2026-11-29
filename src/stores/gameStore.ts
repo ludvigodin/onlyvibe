@@ -6,11 +6,13 @@ import {
   bootstrapCodingRepository,
   createWalk,
   generateChunk,
+  getBoardFeed,
   loadWalk,
   openCodingRepository,
   getOpenCodePreflight,
   probeCodingPath,
   resumeLastSession,
+  type BoardMessage,
   type OpenCodePreflight,
   repinCodingHead as repinCodingHeadApi,
   retryGeneration as retryGenerationApi,
@@ -59,11 +61,14 @@ type GameStore = {
   tombstones: Set<string>;
   refreshEpoch: number;
   feedPollEpoch: number;
+  boardFeed: BoardMessage[];
   opencodePreflight: OpenCodePreflight | null;
   setError: (error: string | null) => void;
   clearError: () => void;
   clearLastCommit: () => void;
   setWalkSpeed: (speed: number) => void;
+  setBoardFeed: (msgs: BoardMessage[]) => void;
+  refreshBoardFeed: () => Promise<void>;
   bootstrap: () => Promise<void>;
   registerRepository: (path: string) => Promise<OpenRepositoryResult>;
   probePath: (path: string) => Promise<CodingPathProbe>;
@@ -115,6 +120,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   tombstones: new Set(),
   refreshEpoch: 0,
   feedPollEpoch: 0,
+  boardFeed: [],
   opencodePreflight: null,
 
   bumpFeedPoll: () => set((s) => ({ feedPollEpoch: s.feedPollEpoch + 1 })),
@@ -123,6 +129,17 @@ export const useGameStore = create<GameStore>((set, get) => ({
   clearError: () => set({ error: null }),
   clearLastCommit: () => set({ lastCommitHash: null }),
   setWalkSpeed: (speed) => set({ walkSpeed: speed }),
+  setBoardFeed: (msgs) => set({ boardFeed: msgs }),
+  refreshBoardFeed: async () => {
+    const { sessionId } = get();
+    if (!sessionId) return;
+    try {
+      const msgs = await getBoardFeed(sessionId, 24);
+      set({ boardFeed: msgs });
+    } catch {
+      /* non-fatal */
+    }
+  },
 
   bootstrap: async () => {
     if (get().booted) return;
@@ -500,6 +517,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
       sessionId: null,
       objects: [],
       walkSpeed: 0,
+      boardFeed: [],
       lastCommitHash: null,
       lastAppliedTitle: null,
       recoveryStatus: null,

@@ -27,16 +27,20 @@ fn comment_for(path: &str, note: &str) -> String {
 }
 
 /// Write the plan into the repo (OpenCode or fixture). Does not finalize the ledger.
+///
+/// `verify_feedback` is set on the single automatic retry after a failed verify so the
+/// implementer can target the error; omit on the first attempt.
 pub fn write_changes(
     repo_path: &str,
     seed: &str,
     title: &str,
     plan: &AgreedPlan,
+    verify_feedback: Option<&str>,
 ) -> AppResult<()> {
     if llm::fixture_agents() {
         fixture_write(repo_path, plan)
     } else {
-        opencode_run(repo_path, seed, title, plan)
+        opencode_run(repo_path, seed, title, plan, verify_feedback)
     }
 }
 
@@ -145,14 +149,27 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> AppResult<()> {
     result
 }
 
-fn opencode_run(repo_path: &str, seed: &str, title: &str, plan: &AgreedPlan) -> AppResult<()> {
+fn opencode_run(
+    repo_path: &str,
+    seed: &str,
+    title: &str,
+    plan: &AgreedPlan,
+    verify_feedback: Option<&str>,
+) -> AppResult<()> {
     let bin = which_opencode().ok_or_else(|| AppError::msg("needs_opencode"))?;
-    let prompt = format!(
+    let mut prompt = format!(
         "OnlyVibe implementer. Seed: {seed}\nTask: {title}\nAgreed plan JSON:\n{}\n\
          Edit only these paths: {:?}. Keep changes small. Do not run destructive git commands.",
         serde_json::to_string(plan).unwrap_or_default(),
         plan.paths
     );
+    if let Some(fb) = verify_feedback.filter(|s| !s.trim().is_empty()) {
+        prompt.push_str(
+            "\n\nPrevious project verify failed. Fix the failure with a small edit, then stop.\n\
+             Verify error:\n",
+        );
+        prompt.push_str(fb);
+    }
     let mut child = Command::new(&bin)
         .args([
             "run",

@@ -134,6 +134,43 @@ fn fixture_recommender_creates_ready_tasks_without_touching_repo() {
 }
 
 #[test]
+fn fixture_recommendations_persist_structured_card_fields() {
+    let f = setup();
+    assert_eq!(f.generate(), GenerationOutcome::Generated(3));
+    let db = f.state.db.lock();
+    let metas = db.proposal_meta_for_walk(&f.walk_id).unwrap();
+    assert!(!metas.is_empty());
+    for (object_id, meta) in &metas {
+        let proposal = db.get_proposal_by_object(object_id).unwrap().unwrap();
+        assert!(
+            !proposal.why.is_empty(),
+            "fixture why missing for {}",
+            proposal.title
+        );
+        assert!(
+            matches!(proposal.effort.as_str(), "S" | "M"),
+            "effort={}",
+            proposal.effort
+        );
+        assert!(
+            !proposal.likely_paths.is_empty(),
+            "likely_paths empty for {}",
+            proposal.title
+        );
+        for path in &proposal.likely_paths {
+            assert!(
+                f.repo().join(path).is_file(),
+                "likely path missing on disk: {path}"
+            );
+        }
+        assert!(!meta.path.is_empty(), "meta path label empty");
+        assert_eq!(meta.why, proposal.why);
+        assert_eq!(meta.effort, proposal.effort);
+        assert_eq!(meta.likely_paths, proposal.likely_paths);
+    }
+}
+
+#[test]
 fn collect_runs_council_implements_verifies_commits_and_awards() {
     let f = setup();
     f.generate();
@@ -158,10 +195,24 @@ fn collect_runs_council_implements_verifies_commits_and_awards() {
     let ledger = db.applied_ledger(&f.walk_id).unwrap();
     assert!(ledger.is_empty(), "committed apps leave the applied ledger");
     let feed = db.board_feed(&f.walk_id, 50).unwrap();
-    assert!(feed.iter().any(|m| m.agent == "architect"));
+    assert!(feed.iter().any(|m| m.agent == "planner"));
+    assert!(feed.iter().any(|m| m.agent == "critic"));
     assert!(feed.iter().any(|m| m.channel == "plan"));
     assert!(feed.iter().any(|m| m.channel == "verify"));
     assert!(feed.iter().any(|m| m.channel == "commit"));
+    let hint = db
+        .board_get_fact(&f.walk_id, apply::ADJACENT_HINT_FACT)
+        .unwrap();
+    assert!(
+        hint.as_ref().is_some_and(|h| {
+            first
+                .title
+                .as_ref()
+                .map(|t| h.contains(t))
+                .unwrap_or(false)
+        }),
+        "success should leave adjacent_hint for recommender: {hint:?}"
+    );
     drop(db);
 
     let again = f.collect(&obj);
@@ -283,6 +334,7 @@ fn failed_collect_discard_retry_and_recollect() {
         &walk.seed,
         &proposal.title,
         &plan,
+        None,
     )
     .unwrap();
     assert!(!git(f.repo(), &["status", "--porcelain"]).is_empty());
@@ -332,11 +384,77 @@ fn failed_collect_discard_retry_and_recollect() {
             .board_get_fact(&f.walk_id, &format!("fail:{}", proposal.id))
             .unwrap()
             .is_none());
+        assert!(db
+            .board_get_fact(&f.walk_id, &format!("verify_fail:{}", proposal.id))
+            .unwrap()
+            .is_none());
     }
 
     let again = f.collect(&obj);
     assert!(again.success, "{}", again.message);
     assert!(again.applied);
+}
+
+#[test]
+fn verify_fail_records_board_fact_and_follow_up() {
+    use super::council::AgreedPlan;
+    use super::verify;
+
+    let f = setup();
+    f.generate();
+    let obj = f.ready_object();
+    let proposal = f
+        .state
+        .db
+        .lock()
+        .get_proposal_by_object(&obj)
+        .unwrap()
+        .unwrap();
+
+    let plan = AgreedPlan {
+        goal: proposal.title.clone(),
+        steps: vec![],
+        paths: vec!["src/a.rs".into()],
+        verify: vec![vec!["false".into()]],
+        commit: false,
+    };
+    let verified = verify::run(&f.state, &f.walk_id, f.repo().to_str().unwrap(), &plan).unwrap();
+    assert!(!verified.ok, "false argv should fail verify");
+
+    {
+        let db = f.state.db.lock();
+        apply::note_verify_failure(
+            &db,
+            &f.walk_id,
+            &proposal.id,
+            &proposal.title,
+            &verified.summary,
+        )
+        .unwrap();
+        apply::note_verify_follow_up(&db, &f.walk_id, &proposal.title, &verified.summary)
+            .unwrap();
+        let fail_fact = db
+            .board_get_fact(&f.walk_id, &format!("verify_fail:{}", proposal.id))
+            .unwrap();
+        assert!(
+            fail_fact.as_ref().is_some_and(|v| v.contains("Verify failed")),
+            "expected verify_fail fact, got {fail_fact:?}"
+        );
+        let follow = db
+            .board_get_fact(&f.walk_id, apply::FOLLOW_UP_FACT)
+            .unwrap();
+        assert!(
+            follow
+                .as_ref()
+                .is_some_and(|v| v.contains(&proposal.title)),
+            "expected follow_up fact, got {follow:?}"
+        );
+        let feed = db.board_feed(&f.walk_id, 40).unwrap();
+        assert!(feed.iter().any(|m| m.agent == "verifier" && m.text.contains("Verify failed")));
+        assert!(feed
+            .iter()
+            .any(|m| m.channel == "recommend" && m.text.contains("Follow-up")));
+    }
 }
 
 fn bootstrap_idea_txt_repo_recommends() {

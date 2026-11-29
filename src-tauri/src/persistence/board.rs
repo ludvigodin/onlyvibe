@@ -124,6 +124,14 @@ impl Database {
             .map_err(AppError::from)
     }
 
+    pub fn board_clear_fact(&self, walk_id: &str, key: &str) -> AppResult<()> {
+        self.conn.execute(
+            "DELETE FROM board_facts WHERE walk_id=?1 AND key=?2",
+            params![walk_id, key],
+        )?;
+        Ok(())
+    }
+
     pub fn board_task_for_proposal(&self, proposal_id: &str) -> AppResult<Option<BoardTask>> {
         self.conn
             .query_row(
@@ -428,6 +436,10 @@ impl Database {
         tx.execute(
             "DELETE FROM board_facts WHERE walk_id=?1 AND key=?2",
             params![walk_id, format!("fail:{proposal_id}")],
+        )?;
+        tx.execute(
+            "DELETE FROM board_facts WHERE walk_id=?1 AND key=?2",
+            params![walk_id, format!("verify_fail:{proposal_id}")],
         )?;
         tx.commit()?;
         Ok(())

@@ -6,12 +6,120 @@
 use super::council::{self, MAX_COUNCILS};
 use super::commit;
 use super::implement;
+use super::verify::VerifyResult;
 use super::{check_workspace, load_walk_and_repo, reconcile_walk};
 use crate::error::{AppError, AppResult};
-use crate::persistence::BoardTask;
+use crate::persistence::{BoardTask, Database};
 use crate::state::{now_rfc3339, AppState};
 use serde::Serialize;
 use std::collections::HashSet;
+
+/// Bounded verify-failure note stored as `verify_fail:{proposal_id}` for walk memory.
+const VERIFY_FAIL_FACT_MAX: usize = 400;
+/// Feedback passed into the single automatic implement retry.
+const VERIFY_RETRY_FEEDBACK_MAX: usize = 1_500;
+/// Walk-level hint so the next recommender batch prefers adjacent work.
+pub(crate) const ADJACENT_HINT_FACT: &str = "adjacent_hint";
+/// Walk-level follow-up after a permanent verify fail (recommender signal).
+pub(crate) const FOLLOW_UP_FACT: &str = "follow_up";
+
+fn bound_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let t: String = s.chars().take(max).collect();
+    format!("{t}…")
+}
+
+fn verify_fail_key(proposal_id: &str) -> String {
+    format!("verify_fail:{proposal_id}")
+}
+
+fn verify_error_summary(verified: &VerifyResult) -> String {
+    let mut s = verified.summary.clone();
+    if !verified.detail.trim().is_empty() {
+        let tail = bound_chars(verified.detail.trim(), 280);
+        s = format!("{s} | {tail}");
+    }
+    bound_chars(&s, VERIFY_FAIL_FACT_MAX)
+}
+
+fn retry_feedback(verified: &VerifyResult) -> String {
+    let mut s = verified.summary.clone();
+    if !verified.detail.trim().is_empty() {
+        s.push('\n');
+        s.push_str(verified.detail.trim());
+    }
+    bound_chars(&s, VERIFY_RETRY_FEEDBACK_MAX)
+}
+
+/// Post + store a verify failure so HUD/board and Fix 4 walk memory can see it.
+pub(crate) fn note_verify_failure(
+    db: &Database,
+    walk_id: &str,
+    proposal_id: &str,
+    title: &str,
+    summary: &str,
+) -> AppResult<()> {
+    let bounded = bound_chars(summary, VERIFY_FAIL_FACT_MAX);
+    db.board_set_fact(walk_id, &verify_fail_key(proposal_id), &bounded, "verifier")?;
+    db.board_post(
+        walk_id,
+        "verifier",
+        "verify",
+        &format!("Verify failed for “{title}”: {bounded}"),
+    )?;
+    Ok(())
+}
+
+/// After a permanent verify fail: leave a recommender follow-up signal (title + short reason).
+pub(crate) fn note_verify_follow_up(
+    db: &Database,
+    walk_id: &str,
+    title: &str,
+    summary: &str,
+) -> AppResult<()> {
+    let bounded = bound_chars(summary, VERIFY_FAIL_FACT_MAX);
+    let value = bound_chars(
+        &format!("Fix verify for “{title}”: {bounded}"),
+        VERIFY_FAIL_FACT_MAX,
+    );
+    db.board_set_fact(walk_id, FOLLOW_UP_FACT, &value, "verifier")?;
+    db.board_post(
+        walk_id,
+        "system",
+        "recommend",
+        &format!("Follow-up needed after verify fail: {value}"),
+    )?;
+    Ok(())
+}
+
+/// Bias the next recommender batch toward work adjacent to a successful apply.
+pub(crate) fn note_adjacent_success(
+    db: &Database,
+    walk_id: &str,
+    title: &str,
+    paths: &[String],
+) -> AppResult<()> {
+    let path_label = if paths.is_empty() {
+        "(no paths)".to_string()
+    } else {
+        paths
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let value = bound_chars(
+        &format!("{title}\npaths: {path_label}"),
+        VERIFY_FAIL_FACT_MAX,
+    );
+    db.board_set_fact(walk_id, ADJACENT_HINT_FACT, &value, "system")?;
+    let _ = db.board_clear_fact(walk_id, FOLLOW_UP_FACT);
+    Ok(())
+}
+
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -312,6 +420,9 @@ fn run_claimed_pipeline(
             &proposal_id,
             &title,
             &summary,
+            &proposal.why,
+            &proposal.likely_paths,
+            &proposal.effort,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -333,7 +444,7 @@ fn run_claimed_pipeline(
         }
 
         let allowed: HashSet<String> = plan.paths.iter().cloned().collect();
-        if let Err(e) = implement::write_changes(repo_path, &walk.seed, &title, &plan) {
+        if let Err(e) = implement::write_changes(repo_path, &walk.seed, &title, &plan, None) {
             let err = e.to_string();
             let db = state.db.lock();
             let _ = db.board_release_locks(task.id);
@@ -354,23 +465,95 @@ fn run_claimed_pipeline(
             );
         }
 
-        let verified = match super::verify::run(state, walk_id, repo_path, &plan) {
+        let mut verified = match super::verify::run(state, walk_id, repo_path, &plan) {
             Ok(v) => v,
             Err(e) => {
                 let db = state.db.lock();
+                let _ = note_verify_failure(
+                    &db,
+                    walk_id,
+                    &proposal_id,
+                    &title,
+                    &e.to_string(),
+                );
                 let _ = db.board_release_locks(task.id);
                 let _ = db.board_fail_task(&proposal_id, &e.to_string());
                 return Ok(fail(format!("Verify error: {e}")));
             }
         };
+
+        // At most one automatic retry: feed verify error into implement, then verify again.
         if !verified.ok {
+            let summary = verify_error_summary(&verified);
+            let feedback = retry_feedback(&verified);
+            {
+                let db = state.db.lock();
+                let _ = note_verify_failure(&db, walk_id, &proposal_id, &title, &summary);
+                let _ = db.board_post(
+                    walk_id,
+                    "implementer",
+                    "build",
+                    &format!(
+                        "Retrying once after verify fail: {}",
+                        bound_chars(&summary, 160)
+                    ),
+                );
+            }
+            if let Err(e) =
+                implement::write_changes(repo_path, &walk.seed, &title, &plan, Some(&feedback))
+            {
+                let err = e.to_string();
+                let db = state.db.lock();
+                let _ = note_verify_follow_up(&db, walk_id, &title, &summary);
+                let _ = db.board_release_locks(task.id);
+                let _ = db.board_fail_task(&proposal_id, &format!("verify retry implement: {err}"));
+                return Ok(fail(format!(
+                    "Project check failed: {summary}. Retry implement failed: {err}. Working tree left dirty for inspect."
+                )));
+            }
+            {
+                let db = state.db.lock();
+                let _ = db.board_post(
+                    walk_id,
+                    "implementer",
+                    "build",
+                    &format!("Rewrote changes for: {title} (verify retry)"),
+                );
+            }
+            verified = match super::verify::run(state, walk_id, repo_path, &plan) {
+                Ok(v) => v,
+                Err(e) => {
+                    let db = state.db.lock();
+                    let _ = note_verify_failure(
+                        &db,
+                        walk_id,
+                        &proposal_id,
+                        &title,
+                        &e.to_string(),
+                    );
+                    let _ = note_verify_follow_up(&db, walk_id, &title, &summary);
+                    let _ = db.board_release_locks(task.id);
+                    let _ = db.board_fail_task(&proposal_id, &e.to_string());
+                    return Ok(fail(format!("Verify error after retry: {e}")));
+                }
+            };
+            if !verified.ok {
+                let summary = verify_error_summary(&verified);
+                let db = state.db.lock();
+                let _ = note_verify_failure(&db, walk_id, &proposal_id, &title, &summary);
+                let _ = note_verify_follow_up(&db, walk_id, &title, &summary);
+                let _ = db.board_release_locks(task.id);
+                let _ = db.board_fail_task(&proposal_id, &summary);
+                return Ok(fail(format!(
+                    "Project check failed after retry: {summary}. Agents left the working tree dirty for you to inspect."
+                )));
+            }
+        }
+
+        // Clear first-attempt verify_fail note once verify ultimately passes.
+        {
             let db = state.db.lock();
-            let _ = db.board_release_locks(task.id);
-            let _ = db.board_fail_task(&proposal_id, &verified.summary);
-            return Ok(fail(format!(
-                "Project check failed: {}. Agents left the working tree dirty for you to inspect.",
-                verified.summary
-            )));
+            let _ = db.board_clear_fact(walk_id, &verify_fail_key(&proposal_id));
         }
 
         let path_hashes = match implement::snapshot_dirty(repo_path, &allowed) {
@@ -406,6 +589,9 @@ fn run_claimed_pipeline(
                         "verify",
                         &format!("Accepted: {title} ({})", verified.summary),
                     );
+                    if !finalized.already_applied {
+                        let _ = note_adjacent_success(&db, walk_id, &title, &plan.paths);
+                    }
                 }
                 let mut out = ApplyResult {
                     success: true,

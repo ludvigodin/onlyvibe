@@ -44,22 +44,6 @@ function formatFeedTime(ts: number): string {
   }
 }
 
-function AgentFeed() {
-  const msgs = useBoardFeed(12);
-  if (!msgs.length) return null;
-  return (
-    <div className="hud-feed" aria-label="Agent feed">
-      {msgs.slice(-6).map((m) => (
-        <div key={m.id} className="hud-feed-line">
-          <span className="hud-feed-agent">{m.agent}</span>
-          <span className="hud-feed-ch">#{m.channel}</span>
-          <span>{m.text}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 function DebugLogPanel({ onClose }: { onClose: () => void }) {
   const msgs = useBoardFeed(200);
   const generationStatus = useGameStore((s) => s.generationStatus);
@@ -142,6 +126,11 @@ function FailedCollectPanel({
   return (
     <div className="hud-recover" role="region" aria-label="Failed collect recovery">
       <div className="hud-recover-title">Collect failed: {proposal.text}</div>
+      {(proposal.effort || proposal.path) && (
+        <p className="hud-recover-reason">
+          {[proposal.effort, proposal.path].filter(Boolean).join(" · ")}
+        </p>
+      )}
       {proposal.failReason && (
         <p className="hud-recover-reason">{proposal.failReason}</p>
       )}
@@ -163,10 +152,10 @@ function FailedCollectPanel({
 
 function formatGenerationStatus(status: string): string {
   if (status === "needs_openai_key") {
-    return "Connect an OpenAI key (Leave walk → Connect) to spawn ideas around you";
+    return "Connect an OpenAI key (Leave → Connect) to spawn ideas";
   }
   if (status === "needs_opencode") {
-    return "Install the OpenCode CLI (Leave walk → setup) or set ONLYVIBE_OPENCODE before walking into ideas";
+    return "Install OpenCode CLI (Leave → setup) or set ONLYVIBE_OPENCODE";
   }
   if (status === "generating") return "Generating ideas…";
   if (status === "ready") return "Ideas ready";
@@ -174,13 +163,13 @@ function formatGenerationStatus(status: string): string {
   if (status.startsWith("error:")) {
     const detail = status.slice("error:".length).trim();
     if (isHeadMovedMessage(detail)) {
-      return "HEAD moved outside OnlyVibe. Continue on the current commit if the tree is clean, or leave and start a new walk.";
+      return "HEAD moved outside OnlyVibe. Continue on current commit if clean, or leave.";
     }
     if (detail.includes("Unsafe Git state") || detail.includes("unexpected change")) {
-      return `Git blocked generation: ${detail}. Commit or restore local changes, then Retry.`;
+      return `Git blocked: ${detail}. Commit or restore, then Retry.`;
     }
     if (detail.includes("no approved source files")) {
-      return "No editable source files found in this repo yet";
+      return "No editable source files found yet";
     }
     return `Generation failed: ${detail}`;
   }
@@ -219,7 +208,7 @@ function ActiveAgentsStrip({ items }: { items: CodeProposalObject[] }) {
   return (
     <div className="hud-agents" aria-label="Agents currently working">
       <div className="hud-agents-title">
-        Agents {running}/2 working
+        Agents {running}/2
         {waiting > 0 ? ` · ${waiting} queued` : ""}
       </div>
       {items.map((o) => (
@@ -228,12 +217,11 @@ function ActiveAgentsStrip({ items }: { items: CodeProposalObject[] }) {
           <span className="hud-agents-name">{o.text}</span>
         </div>
       ))}
-      <p className="hud-agents-hint">
-        Walk into ideas to queue them. Up to 2 run at once; the rest wait in line.
-      </p>
     </div>
   );
 }
+
+const HINT_HIDE_MS = 10000;
 
 export function HUD() {
   const score = useGameStore((s) => s.score);
@@ -263,8 +251,10 @@ export function HUD() {
   const retryFailedProposal = useGameStore((s) => s.retryFailedProposal);
   const discardFailedEdits = useGameStore((s) => s.discardFailedEdits);
   const [debugOpen, setDebugOpen] = useState(false);
+  const [hintVisible, setHintVisible] = useState(true);
 
   const repoName = repoPath.split(/[/\\]/).filter(Boolean).pop() ?? repoPath;
+  const repoLabel = `${repoName}@${branch}`;
   const nearestFailed = useMemo(() => {
     let best: { obj: CodeProposalObject; dist: number } | null = null;
     for (const obj of objects) {
@@ -283,7 +273,11 @@ export function HUD() {
   const headMoved =
     (error != null && isHeadMovedMessage(error)) ||
     (generationStatus != null && isHeadMovedMessage(generationStatus));
-  const speedMph = walkSpeed * 2.237;
+  const showRetry =
+    generationStatus != null &&
+    generationStatus !== "paused" &&
+    generationStatus !== "ready";
+  const flowPct = Math.min(100, (walkSpeed / Math.max(0.1, maxWalkSpeed)) * 100);
 
   useEffect(() => {
     if (!lastCommitHash) return;
@@ -291,42 +285,42 @@ export function HUD() {
     return () => window.clearTimeout(id);
   }, [lastCommitHash, clearLastCommit]);
 
+  useEffect(() => {
+    const id = window.setTimeout(() => setHintVisible(false), HINT_HIDE_MS);
+    return () => window.clearTimeout(id);
+  }, []);
+
   return (
     <div className="hud">
       <div className="hud-corner hud-top-left">
-        <div className="hud-brand">OnlyVibe</div>
-        <div className="hud-panel hud-stats">
-          <div>
-            <span className="label">Score</span>
-            <strong>{score}</strong>
+        <div className="hud-identity">
+          <div className="hud-brand">OnlyVibe</div>
+          <div className="hud-repo-chip" title={repoLabel}>
+            {repoLabel}
           </div>
-          <div>
-            <span className="label">Distance</span>
-            <strong>{distance.toFixed(1)} m</strong>
-          </div>
-          <div>
-            <span className="label">Uncommitted</span>
-            <strong>{pendingCount}</strong>
-          </div>
-          <div className="hud-repo">
-            <span className="label">Repo</span>
-            <strong>
-              {repoName}
-              <span className="branch">@{branch}</span>
-            </strong>
+          <div className="hud-metrics" aria-label="Walk metrics">
+            <span>
+              <em>Score</em> {score}
+            </span>
+            <span>
+              <em>Dist</em> {distance.toFixed(0)}m
+            </span>
+            <span>
+              <em>Pending</em> {pendingCount}
+            </span>
           </div>
         </div>
       </div>
 
       <div className="hud-corner hud-top-right">
-        <div className="hud-panel hud-top-actions">
+        <div className="hud-actions">
           <button
             type="button"
             className="hud-link"
             disabled={mutating}
             onClick={() => void setPaused(!codingPaused)}
           >
-            {codingPaused ? "Resume generation" : "Pause generation"}
+            {codingPaused ? "Resume" : "Pause"}
           </button>
           {headMoved && (
             <button
@@ -335,17 +329,17 @@ export function HUD() {
               disabled={mutating || busy}
               onClick={() => void continueOnCurrentHead()}
             >
-              Continue on current HEAD
+              Continue
             </button>
           )}
-          {generationStatus && generationStatus !== "paused" && (
+          {showRetry && (
             <button
               type="button"
               className="hud-link"
               disabled={mutating}
               onClick={() => void retryGeneration()}
             >
-              Retry generation
+              Retry
             </button>
           )}
           <button
@@ -354,10 +348,10 @@ export function HUD() {
             aria-pressed={debugOpen}
             onClick={() => setDebugOpen((v) => !v)}
           >
-            {debugOpen ? "Hide log" : "Debug log"}
+            {debugOpen ? "Hide log" : "Log"}
           </button>
           <button type="button" className="hud-link" onClick={returnToStart}>
-            Leave walk
+            Leave
           </button>
         </div>
       </div>
@@ -373,7 +367,6 @@ export function HUD() {
             onRetry={() => void retryFailedProposal(nearestFailed.id)}
           />
         )}
-        {!debugOpen && <AgentFeed />}
         <ActiveAgentsStrip items={busyAgents} />
         {(generationStatus || recoveryStatus || lastAppliedTitle || mutating) && (
           <div className="hud-status">
@@ -392,7 +385,7 @@ export function HUD() {
               </span>
             )}
             {recoveryStatus && <span className="warn">Recovery: {recoveryStatus}</span>}
-            {lastAppliedTitle && <span>Last applied: {lastAppliedTitle}</span>}
+            {lastAppliedTitle && <span>Last: {lastAppliedTitle}</span>}
           </div>
         )}
         {lastCommitHash && (
@@ -407,7 +400,7 @@ export function HUD() {
                 disabled={mutating || busy}
                 onClick={() => void continueOnCurrentHead()}
               >
-                Continue on current HEAD
+                Continue
               </button>
             )}
             <button type="button" onClick={clearError}>
@@ -417,25 +410,18 @@ export function HUD() {
         )}
       </div>
 
-      <div className="hud-corner hud-bottom-center">
-        <div className="hud-hint">
-          W/S move · A/D turn · Space jump · drag look · collect to plan/build/verify · council may
-          commit to local Git
+      {hintVisible && (
+        <div className="hud-corner hud-bottom-center">
+          <div className="hud-hint">
+            WASD / left stick · drag / right stick · R2 rise · L2 sink · brush center
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="hud-corner hud-bottom-right">
-        <div className="hud-panel hud-speed">
-          <span className="label">Speed</span>
-          <strong className="hud-speed-value">{speedMph.toFixed(0)}</strong>
-          <span className="hud-speed-unit">mph</span>
-          <div className="hud-speed-meter" aria-hidden>
-            <div
-              className="hud-speed-meter-fill"
-              style={{
-                width: `${Math.min(100, (walkSpeed / Math.max(0.1, maxWalkSpeed)) * 100)}%`,
-              }}
-            />
+        <div className="hud-flow" aria-label="Flow meter">
+          <div className="hud-flow-meter" aria-hidden>
+            <div className="hud-flow-meter-fill" style={{ width: `${flowPct}%` }} />
           </div>
         </div>
       </div>

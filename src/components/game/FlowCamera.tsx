@@ -1,36 +1,39 @@
 import { useFrame, useThree } from "@react-three/fiber";
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
-import { playerMotion } from "./playerMotion";
+import { flowHub } from "./flowHub";
+import { flowLook } from "./flowLook";
+import { readFlowLookDelta } from "./inputKeys";
+import { EYE_HEIGHT } from "./wordCloudMath";
 
-const CHASE_DISTANCE = 6.5;
-const CHASE_HEIGHT = 2.2;
-const LOOK_HEIGHT = 1.35;
-const PITCH_MIN = -0.35;
-const PITCH_MAX = 0.55;
-const HEADING_BIAS = 1.8;
+const PITCH_MIN = -1.05;
+const PITCH_MAX = 1.05;
 
-type ChaseCameraProps = {
+type FlowCameraProps = {
+  /** Fallback before FlowMote publishes the hub. */
   target: [number, number, number];
 };
 
-export function ChaseCamera({ target }: ChaseCameraProps) {
+/** Hub camera: eye-height snap to the mote so the word ring sits around the crosshair. */
+export function FlowCamera({ target }: FlowCameraProps) {
   const { camera, gl } = useThree();
-  const yawOffset = useRef(0);
-  const pitch = useRef(0.18);
+  const yaw = useRef(0);
+  const pitch = useRef(0);
   const dragging = useRef(false);
   const lastPointer = useRef({ x: 0, y: 0 });
-  const desired = useRef(new THREE.Vector3());
-  const look = useRef(new THREE.Vector3());
-  const smoothedYaw = useRef(0);
+  const lookTarget = useRef(new THREE.Vector3());
 
   useEffect(() => {
     const el = gl.domElement;
+    el.style.cursor = "grab";
+    el.tabIndex = 0;
 
     const onPointerDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
       dragging.current = true;
       lastPointer.current = { x: e.clientX, y: e.clientY };
+      el.style.cursor = "grabbing";
+      el.focus({ preventScroll: true });
       el.setPointerCapture(e.pointerId);
     };
     const onPointerMove = (e: PointerEvent) => {
@@ -38,14 +41,15 @@ export function ChaseCamera({ target }: ChaseCameraProps) {
       const dx = e.clientX - lastPointer.current.x;
       const dy = e.clientY - lastPointer.current.y;
       lastPointer.current = { x: e.clientX, y: e.clientY };
-      yawOffset.current -= dx * 0.005;
+      yaw.current -= dx * 0.0045;
       pitch.current = Math.min(
         PITCH_MAX,
-        Math.max(PITCH_MIN, pitch.current + dy * 0.004),
+        Math.max(PITCH_MIN, pitch.current - dy * 0.0035),
       );
     };
     const onPointerUp = (e: PointerEvent) => {
       dragging.current = false;
+      el.style.cursor = "grab";
       try {
         el.releasePointerCapture(e.pointerId);
       } catch {
@@ -67,34 +71,30 @@ export function ChaseCamera({ target }: ChaseCameraProps) {
 
   useFrame((_, delta) => {
     const dt = Math.min(delta, 0.05);
-    const heading = playerMotion.heading;
-
-    // Softly collapse yaw offset toward 0 so A/D turns keep the camera behind.
-    if (!dragging.current) {
-      const decay = 1 - Math.exp(-HEADING_BIAS * dt);
-      yawOffset.current += (0 - yawOffset.current) * decay * 0.35;
+    const look = readFlowLookDelta(dt);
+    if (look.yaw !== 0 || look.pitch !== 0) {
+      yaw.current += look.yaw;
+      pitch.current = Math.min(
+        PITCH_MAX,
+        Math.max(PITCH_MIN, pitch.current + look.pitch),
+      );
     }
 
-    const chaseYaw = heading + Math.PI + yawOffset.current;
-    smoothedYaw.current +=
-      ((chaseYaw - smoothedYaw.current + Math.PI * 3) % (Math.PI * 2) - Math.PI) *
-      (1 - Math.exp(-dt * 8));
+    flowLook.yaw = yaw.current;
+    flowLook.pitch = pitch.current;
 
-    const yaw = smoothedYaw.current;
-    const cosP = Math.cos(pitch.current);
-    const sinP = Math.sin(pitch.current);
-    const dist = CHASE_DISTANCE * cosP;
-    const height = CHASE_HEIGHT + CHASE_DISTANCE * sinP;
+    const x = flowHub.ready ? flowHub.x : target[0];
+    const y = (flowHub.ready ? flowHub.y : target[1]) + EYE_HEIGHT;
+    const z = flowHub.ready ? flowHub.z : target[2];
+    camera.position.set(x, y, z);
 
-    desired.current.set(
-      target[0] + Math.sin(yaw) * dist,
-      target[1] + height,
-      target[2] + Math.cos(yaw) * dist,
+    const cy = Math.cos(pitch.current);
+    lookTarget.current.set(
+      x + Math.sin(yaw.current) * cy,
+      y + Math.sin(pitch.current),
+      z + Math.cos(yaw.current) * cy,
     );
-
-    camera.position.lerp(desired.current, 1 - Math.exp(-dt * 10));
-    look.current.set(target[0], target[1] + LOOK_HEIGHT, target[2]);
-    camera.lookAt(look.current);
+    camera.lookAt(lookTarget.current);
   });
 
   return null;

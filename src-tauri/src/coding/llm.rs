@@ -5,7 +5,19 @@ use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
 
+/// Strong default for plan / council (planner + critic).
 pub const DEFAULT_MODEL: &str = "gpt-4o";
+/// Cheaper/faster default for the recommender.
+pub const DEFAULT_RECOMMEND_MODEL: &str = "gpt-4o-mini";
+
+/// Which OpenAI chat model tier a caller wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelTier {
+    /// Recommender: faster/cheaper.
+    Recommend,
+    /// Planner / critic (and any other strong chat use).
+    Plan,
+}
 
 #[derive(Debug, Deserialize)]
 struct ChatResponse {
@@ -24,11 +36,28 @@ struct ChatMessage {
     refusal: Option<String>,
 }
 
-pub fn openai_model() -> String {
-    std::env::var("ONLYVIBE_OPENAI_MODEL")
+fn env_model(var: &str, default: &str) -> String {
+    std::env::var(var)
         .ok()
         .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MODEL.into())
+        .unwrap_or_else(|| default.into())
+}
+
+/// Strong / plan model. Override with `ONLYVIBE_OPENAI_MODEL`.
+pub fn openai_model() -> String {
+    env_model("ONLYVIBE_OPENAI_MODEL", DEFAULT_MODEL)
+}
+
+/// Recommender model. Override with `ONLYVIBE_OPENAI_RECOMMEND_MODEL`.
+pub fn openai_recommend_model() -> String {
+    env_model("ONLYVIBE_OPENAI_RECOMMEND_MODEL", DEFAULT_RECOMMEND_MODEL)
+}
+
+pub fn openai_model_for(tier: ModelTier) -> String {
+    match tier {
+        ModelTier::Recommend => openai_recommend_model(),
+        ModelTier::Plan => openai_model(),
+    }
 }
 
 pub fn fixture_agents() -> bool {
@@ -44,8 +73,8 @@ pub fn fixture_agents() -> bool {
             .unwrap_or(false)
 }
 
-pub fn chat_json(api_key: &str, system: &str, user: &str) -> AppResult<String> {
-    let model = openai_model();
+pub fn chat_json(api_key: &str, tier: ModelTier, system: &str, user: &str) -> AppResult<String> {
+    let model = openai_model_for(tier);
     let body = json!({
         "model": model,
         "store": false,
@@ -116,4 +145,26 @@ pub fn chat_json(api_key: &str, system: &str, user: &str) -> AppResult<String> {
         }
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_tier_defaults() {
+        // Do not assert env overrides here — CI may set them. Defaults are the contract.
+        assert_eq!(DEFAULT_MODEL, "gpt-4o");
+        assert_eq!(DEFAULT_RECOMMEND_MODEL, "gpt-4o-mini");
+        assert_ne!(DEFAULT_MODEL, DEFAULT_RECOMMEND_MODEL);
+    }
+
+    #[test]
+    fn openai_model_for_matches_helpers() {
+        assert_eq!(
+            openai_model_for(ModelTier::Recommend),
+            openai_recommend_model()
+        );
+        assert_eq!(openai_model_for(ModelTier::Plan), openai_model());
+    }
 }

@@ -9,6 +9,7 @@ pub mod commit;
 pub mod recovery;
 pub mod context;
 pub mod council;
+pub mod diversity;
 pub mod implement;
 pub mod llm;
 pub mod recommender;
@@ -24,8 +25,8 @@ use crate::world;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-/// Proposals kept ready near the player (replenished after apply/commit).
-pub const TARGET_READY_PROPOSALS: i64 = 3;
+/// Proposals kept ready in the fog ring (replenished as you flow / eat).
+pub const TARGET_READY_PROPOSALS: i64 = 10;
 const GENERATION_MAX_ATTEMPTS: i64 = 3;
 const GENERATION_COOLDOWN_SECS: i64 = 30;
 const GENERATION_STALE_RUNNING_SECS: i64 = 180;
@@ -270,9 +271,20 @@ pub fn generate_if_needed(
             db.set_generation_status(walk_id, Some("paused"))?;
             return Ok(GenerationOutcome::Skipped("paused"));
         }
-        if db.ready_proposal_count(walk_id, walk.workspace_revision)? >= TARGET_READY_PROPOSALS {
+        // Drop ready ideas that drifted into deep fog so the ring can refill endlessly.
+        let now = now_rfc3339();
+        let _ = db.cull_far_ready_proposals(
+            walk_id,
+            x,
+            z,
+            world::GENERATION_RADIUS + 4.0,
+            &now,
+        )?;
+        let ready = db.ready_proposal_count(walk_id, walk.workspace_revision)?;
+        if ready >= TARGET_READY_PROPOSALS {
             return Ok(GenerationOutcome::Skipped("enough ready"));
         }
+        // No hard refill cooldown: the flow mote slows to match buffer/loading instead.
         if !llm::fixture_agents() && state.get_openai_key().is_none() {
             let _ = db.set_generation_status(walk_id, Some("needs_openai_key"));
             return Ok(GenerationOutcome::Skipped("needs key"));
@@ -323,7 +335,8 @@ pub fn generate_with(
             &now_rfc3339(),
             GENERATION_MAX_ATTEMPTS,
             GENERATION_STALE_RUNNING_SECS,
-            ready == 0,
+            // Reclaim whenever the fog ring is under target (endless refill).
+            ready < TARGET_READY_PROPOSALS,
         )?;
         if claimed.is_some() {
             db.set_generation_status(walk_id, Some("generating"))?;

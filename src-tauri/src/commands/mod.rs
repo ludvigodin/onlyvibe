@@ -117,6 +117,8 @@ pub struct GameConstants {
     pub chunk_size: f64,
     pub proposal_reward: i64,
     pub commit_reward: i64,
+    /// Ready ideas the fog ring aims to keep around the player.
+    pub target_ready_proposals: i64,
 }
 
 fn constants() -> GameConstants {
@@ -128,6 +130,7 @@ fn constants() -> GameConstants {
         chunk_size: world::CHUNK_SIZE,
         proposal_reward: world::PROPOSAL_REWARD,
         commit_reward: world::COMMIT_REWARD,
+        target_ready_proposals: coding::TARGET_READY_PROPOSALS,
     }
 }
 
@@ -499,6 +502,12 @@ pub fn get_proposal_preview(
         db.proposal_line_delta(&proposal.id)?
     };
     let mut diff = format!("# {}\n\n{}\n", proposal.title, proposal.summary);
+    if !proposal.why.is_empty() {
+        diff.push_str(&format!("\n**Why:** {}\n", proposal.why));
+    }
+    if !proposal.effort.is_empty() {
+        diff.push_str(&format!("\n**Effort:** {}\n", proposal.effort));
+    }
     if !path.is_empty() {
         diff.push_str(&format!("\n**Paths:** {path}\n"));
     }

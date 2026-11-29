@@ -21,6 +21,9 @@ export type CodeProposalObject = BaseObject & {
   proposalId: string;
   summary: string;
   path: string;
+  why?: string;
+  effort?: string;
+  likelyPaths?: string[];
   addedLines: number;
   removedLines: number;
   failReason?: string | null;
@@ -80,6 +83,8 @@ export type GameConstants = {
   chunkSize: number;
   proposalReward: number;
   commitReward: number;
+  /** Ready ideas the fog ring aims to keep around the player. */
+  targetReadyProposals: number;
 };
 
 export type WalkState = {
@@ -116,6 +121,9 @@ export type WorldObjectDto = {
   proposalId?: string | null;
   summary?: string | null;
   path?: string | null;
+  why?: string | null;
+  effort?: string | null;
+  likelyPaths?: string[] | null;
   addedLines?: number | null;
   removedLines?: number | null;
   failReason?: string | null;
@@ -196,6 +204,7 @@ export const DEFAULT_CONSTANTS: GameConstants = {
   chunkSize: 20,
   proposalReward: 10,
   commitReward: 100,
+  targetReadyProposals: 10,
 };
 
 const PROPOSAL_STATUSES = new Set([
@@ -243,6 +252,9 @@ export function normalizeObject(dto: WorldObjectDto): WorldObject | null {
       proposalId: dto.proposalId,
       summary: dto.summary ?? "",
       path: dto.path ?? "",
+      why: dto.why ?? "",
+      effort: dto.effort ?? "",
+      likelyPaths: dto.likelyPaths ?? [],
       addedLines: dto.addedLines ?? 0,
       removedLines: dto.removedLines ?? 0,
       failReason: dto.failReason ?? null,

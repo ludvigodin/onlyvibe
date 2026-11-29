@@ -2,41 +2,25 @@ import { Canvas } from "@react-three/fiber";
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { useGameStore } from "../../stores/gameStore";
-import { ChaseCamera } from "./ChaseCamera";
 import { CodeProposalObjectView } from "./CodeProposalObject";
-import { Player } from "./Player";
-import { ProjectBillboard } from "./ProjectBillboard";
-
-function Ground() {
-  return (
-    <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, 0]} receiveShadow>
-      <planeGeometry args={[400, 400]} />
-      <meshStandardMaterial color="#c8d6c0" roughness={0.95} metalness={0} />
-    </mesh>
-  );
-}
+import { CouncilBubbles } from "./CouncilBubbles";
+import { FlowCamera } from "./FlowCamera";
+import { FlowMote } from "./FlowMote";
+import { EYE_HEIGHT, wordWorldY } from "./wordCloudMath";
 
 function SoftSky() {
   return (
     <>
       <color attach="background" args={["#b9cfc0"]} />
-      <fog attach="fog" args={["#b9cfc0", 30, 80]} />
-      <hemisphereLight args={["#e8f0e4", "#6f8a68", 0.55]} />
-      <ambientLight intensity={0.35} />
+      <fog attach="fog" args={["#b9cfc0", 14, 28]} />
+      <hemisphereLight args={["#e8f0e4", "#6f8a68", 0.7]} />
+      <ambientLight intensity={0.45} />
       <directionalLight
-        castShadow
-        position={[18, 28, 12]}
-        intensity={1.25}
+        position={[12, 18, 8]}
+        intensity={0.85}
         color="#fff4e0"
-        shadow-mapSize-width={2048}
-        shadow-mapSize-height={2048}
-        shadow-camera-left={-20}
-        shadow-camera-right={20}
-        shadow-camera-top={20}
-        shadow-camera-bottom={-20}
-        shadow-bias={-0.0002}
       />
-      <directionalLight position={[-12, 10, -8]} intensity={0.25} color="#a8c4d8" />
+      <directionalLight position={[-10, 6, -8]} intensity={0.2} color="#a8c4d8" />
     </>
   );
 }
@@ -45,6 +29,7 @@ function Scene() {
   const objects = useGameStore((s) => s.objects);
   const position = useGameStore((s) => s.position);
   const constants = useGameStore((s) => s.constants);
+  const generationStatus = useGameStore((s) => s.generationStatus);
   const setPosition = useGameStore((s) => s.setPosition);
   const tryApplyProposal = useGameStore((s) => s.tryApplyProposal);
   const refreshChunks = useGameStore((s) => s.refreshChunks);
@@ -62,8 +47,6 @@ function Scene() {
     return () => window.removeEventListener("beforeunload", onUnload);
   }, [persistProgress]);
 
-  // Kick an immediate chunk refresh on enter, then poll while generation is still settling
-  // so proposal labels appear without requiring the player to walk first.
   useEffect(() => {
     void refreshChunks();
     const id = window.setInterval(() => {
@@ -94,22 +77,27 @@ function Scene() {
     }
 
     const state = useGameStore.getState();
-    // Queuing more ideas is allowed while agents work; only skip ready orbs already triggered.
-
     const radius = state.constants.interactionRadius;
     const candidates: { id: string; dist: number }[] = [];
 
+    const eyeY = pos[1] + EYE_HEIGHT;
     for (const obj of state.objects) {
       if (obj.type !== "proposal" || obj.status !== "ready") continue;
       const dx = obj.position[0] - pos[0];
       const dz = obj.position[2] - pos[2];
-      const dist = Math.hypot(dx, dz);
-      if (dist > radius) {
+      const xz = Math.hypot(dx, dz);
+      // XZ-primary brush — vertical band can be taller than the eat radius.
+      if (xz > radius) {
+        triggered.current.delete(obj.id);
+        continue;
+      }
+      const dy = Math.abs(wordWorldY(obj.id) - eyeY);
+      if (dy > radius * 2.2) {
         triggered.current.delete(obj.id);
         continue;
       }
       if (triggered.current.has(obj.id)) continue;
-      candidates.push({ id: obj.id, dist });
+      candidates.push({ id: obj.id, dist: xz });
     }
 
     if (candidates.length === 0) return;
@@ -120,17 +108,16 @@ function Scene() {
   };
 
   const previewRadius = constants.interactionRadius * 3;
+  const showGeneratingPlaceholders = generationStatus === "generating";
 
   return (
     <>
       <SoftSky />
-      <ChaseCamera target={position} />
-      <Ground />
-      <Player onMoved={onMoved} />
-      <ProjectBillboard />
+      <FlowCamera target={position} />
+      <FlowMote onMoved={onMoved} />
+      <CouncilBubbles />
       {objects.map((obj) => {
         if (obj.type !== "proposal") return null;
-        // Taken ideas leave the map while council/OpenCode run; HUD lists them instead.
         if (
           obj.status === "queued" ||
           obj.status === "discussing" ||
@@ -153,17 +140,57 @@ function Scene() {
           />
         );
       })}
+      {showGeneratingPlaceholders && (
+        <FogPlaceholders center={position} radius={constants.visibilityRadius * 0.85} />
+      )}
     </>
   );
 }
 
+function FogPlaceholders({
+  center,
+  radius,
+}: {
+  center: [number, number, number];
+  radius: number;
+}) {
+  const spots = [0, 1, 2].map((i) => {
+    const a = (i / 3) * Math.PI * 2 + 0.4;
+    return (
+      <mesh
+        key={i}
+        position={[
+          center[0] + Math.cos(a) * radius,
+          center[1] + (i - 1) * 0.8,
+          center[2] + Math.sin(a) * radius,
+        ]}
+      >
+        <sphereGeometry args={[0.12, 8, 8]} />
+        <meshBasicMaterial color="#5a6b61" transparent opacity={0.25} />
+      </mesh>
+    );
+  });
+  return <>{spots}</>;
+}
+
 export function World() {
+  const start = useGameStore.getState().position;
   return (
-    <div className="world-root">
+    <div className="world-root" tabIndex={0} role="application" aria-label="Walk view">
       <Canvas
-        shadows
-        camera={{ fov: 55, near: 0.1, far: 200, position: [0, 4, 8] }}
+        camera={{
+          fov: 62,
+          near: 0.1,
+          far: 120,
+          position: [start[0], start[1] + EYE_HEIGHT, start[2]],
+        }}
         gl={{ antialias: true, toneMapping: THREE.ACESFilmicToneMapping }}
+        onCreated={({ gl }) => {
+          gl.domElement.tabIndex = 0;
+          gl.domElement.style.outline = "none";
+          // Ensure the webview receives keys as soon as the walk mounts.
+          gl.domElement.focus({ preventScroll: true });
+        }}
       >
         <Scene />
       </Canvas>

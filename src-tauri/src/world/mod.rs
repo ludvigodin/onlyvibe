@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 pub const CHUNK_SIZE: f64 = 20.0;
 pub const GENERATION_RADIUS: f64 = 40.0;
 pub const VISIBILITY_RADIUS: f64 = 20.0;
-pub const INTERACTION_RADIUS: f64 = 1.2;
+pub const INTERACTION_RADIUS: f64 = 1.6;
 /// Points for each verified applied proposal.
 pub const PROPOSAL_REWARD: i64 = 10;
 pub const COMMIT_REWARD: i64 = 100;
@@ -35,6 +35,12 @@ pub struct WorldObjectDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub likely_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_lines: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed_lines: Option<i64>,
@@ -47,6 +53,9 @@ impl WorldObjectDto {
         self.proposal_id = Some(meta.proposal_id.clone());
         self.summary = Some(meta.summary.clone());
         self.path = Some(meta.path.clone());
+        self.why = Some(meta.why.clone());
+        self.effort = Some(meta.effort.clone());
+        self.likely_paths = Some(meta.likely_paths.clone());
         self.added_lines = Some(meta.added_lines);
         self.removed_lines = Some(meta.removed_lines);
         self.fail_reason = meta.fail_reason.clone();
@@ -72,6 +81,9 @@ impl From<&ObjectRow> for WorldObjectDto {
             proposal_id: None,
             summary: None,
             path: None,
+            why: None,
+            effort: None,
+            likely_paths: None,
             added_lines: None,
             removed_lines: None,
             fail_reason: None,
@@ -107,31 +119,38 @@ pub(crate) fn stable_f64(seed: &str, salt: &str) -> f64 {
     (u64::from_le_bytes(bytes) as f64) / (u64::MAX as f64)
 }
 
-/// Spawn clearing: no proposal is placed within this radius of the origin or the avatar.
-pub const SPAWN_CLEAR_RADIUS: f64 = 4.0;
-const PROPOSAL_MIN_RADIUS: f64 = 5.0;
-const PROPOSAL_MAX_RADIUS: f64 = VISIBILITY_RADIUS - 4.0;
-const PROPOSAL_MIN_GAP: f64 = 2.5;
+/// Spawn clearing: no proposal is placed within this radius of the avatar (clear center).
+pub const SPAWN_CLEAR_RADIUS: f64 = 3.0;
+/// Fog rim: new words appear in this band around the player (readable, approachable).
+const RIM_MIN_RADIUS: f64 = 6.0;
+const RIM_MAX_RADIUS: f64 = 12.0;
+const PROPOSAL_MIN_GAP: f64 = 2.2;
 
-/// Stable ring placement around `(cx, cz)` that avoids occupied spots, the spawn area, and the
-/// avatar. Deterministic for `(seed, key)`.
-pub(crate) fn find_free_position_near(
+/// Fog-rim placement with optional affinity toward a neighbor cluster. Deterministic for `(seed, key)`.
+pub(crate) fn find_fog_rim_position(
     seed: &str,
     key: &str,
     cx: f64,
     cz: f64,
     occupied: &[(f64, f64)],
+    affinity: Option<(f64, f64)>,
 ) -> Option<(f64, f64)> {
-    let avoid = [
-        (0.0, 0.0, SPAWN_CLEAR_RADIUS),
-        (cx, cz, SPAWN_CLEAR_RADIUS),
-    ];
-    for attempt in 0..32 {
-        let angle = std::f64::consts::TAU * stable_f64(seed, &format!("{key}-{attempt}-a"));
-        let radius = PROPOSAL_MIN_RADIUS
-            + stable_f64(seed, &format!("{key}-{attempt}-r")) * (PROPOSAL_MAX_RADIUS - PROPOSAL_MIN_RADIUS);
-        let px = cx + radius * angle.cos();
-        let pz = cz + radius * angle.sin();
+    let avoid = [(cx, cz, SPAWN_CLEAR_RADIUS)];
+    let base_angle = affinity
+        .map(|(ax, az)| (ax - cx).atan2(az - cz))
+        .unwrap_or(0.0);
+    for attempt in 0..48 {
+        let jitter = (stable_f64(seed, &format!("{key}-{attempt}-a")) - 0.5) * std::f64::consts::TAU;
+        let angle = if affinity.is_some() {
+            // Stay near the neighbor cluster (±~50°) while still exploring the rim.
+            base_angle + jitter * 0.28
+        } else {
+            std::f64::consts::TAU * stable_f64(seed, &format!("{key}-{attempt}-full"))
+        };
+        let radius = RIM_MIN_RADIUS
+            + stable_f64(seed, &format!("{key}-{attempt}-r")) * (RIM_MAX_RADIUS - RIM_MIN_RADIUS).max(0.5);
+        let px = cx + radius * angle.sin();
+        let pz = cz + radius * angle.cos();
         let clear_of_zones = avoid
             .iter()
             .all(|(ax, az, r)| ((ax - px).powi(2) + (az - pz).powi(2)).sqrt() >= *r);
@@ -165,9 +184,10 @@ pub(crate) fn ensure_chunk_row(
     Ok(chunk_id)
 }
 
-/// Build (not insert) the world object for a proposal at a stable position near `(cx, cz)`.
-/// Persisting is done atomically with the proposal by `Database::insert_ready_proposal`.
-pub(crate) fn place_proposal_object(
+/// Build (not insert) the world object for a proposal on the fog rim around `(cx, cz)`.
+/// Optional `affinity` pulls placement toward a nearby cluster. Persisting is done atomically
+/// with the proposal by `Database::insert_ready_proposal`.
+pub(crate) fn place_proposal_object_affinity(
     db: &Database,
     walk: &WalkRow,
     proposal_id: &str,
@@ -175,10 +195,16 @@ pub(crate) fn place_proposal_object(
     cx: f64,
     cz: f64,
     occupied: &[(f64, f64)],
+    affinity: Option<(f64, f64)>,
 ) -> AppResult<Option<ObjectRow>> {
-    let Some((px, pz)) =
-        find_free_position_near(&walk.seed, &format!("proposal:{proposal_id}"), cx, cz, occupied)
-    else {
+    let Some((px, pz)) = find_fog_rim_position(
+        &walk.seed,
+        &format!("proposal:{proposal_id}"),
+        cx,
+        cz,
+        occupied,
+        affinity,
+    ) else {
         return Ok(None);
     };
     let (chunk_x, chunk_z) = chunk_coords(px, pz);
