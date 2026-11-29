@@ -161,9 +161,8 @@ pub fn discard_failed_edits(
         }
     };
 
-    let restored = state.with_repo_lock(&repo.path, || {
-        restore_scoped_paths(&repo.path, &scopes)
-    })?;
+    let restored =
+        state.with_repo_lock(&repo.path, || restore_scoped_paths(&repo.path, &scopes))?;
 
     {
         let db = state.db.lock();

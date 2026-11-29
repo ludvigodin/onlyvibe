@@ -55,8 +55,7 @@ pub fn bootstrap_coding_repository(
     state: State<'_, AppState>,
     args: BootstrapCodingRepositoryArgs,
 ) -> Result<OpenRepositoryResult, AppError> {
-    let (info, status) =
-        repository::bootstrap_coding_repository(&args.path, &args.description)?;
+    let (info, status) = repository::bootstrap_coding_repository(&args.path, &args.description)?;
     let db = state.db.lock();
     repository::register_coding_repository(&db, &info, status)
 }
@@ -647,7 +646,9 @@ pub fn set_openai_key(
         return Err(AppError::msg("OpenAI API key cannot be empty"));
     }
     if key.len() < 16 {
-        return Err(AppError::msg("That does not look like a valid OpenAI API key"));
+        return Err(AppError::msg(
+            "That does not look like a valid OpenAI API key",
+        ));
     }
     state.set_openai_key(key)
 }

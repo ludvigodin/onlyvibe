@@ -107,7 +107,11 @@ impl RepoSignals {
         push(&mut s, "Recently touched files", &self.recent_files);
         push(&mut s, "TODO/FIXME/XXX/HACK markers", &self.markers);
         push(&mut s, "Incomplete-module cues", &self.incomplete);
-        push(&mut s, "Thin/missing tests near seed code", &self.thin_tests);
+        push(
+            &mut s,
+            "Thin/missing tests near seed code",
+            &self.thin_tests,
+        );
         push(&mut s, "Test script hints", &self.test_scripts);
         s
     }
@@ -170,25 +174,13 @@ impl RepoSignals {
         if self.recent_files.iter().any(|p| p == path) {
             boost += 5;
         }
-        if self
-            .markers
-            .iter()
-            .any(|m| signal_path(m) == path)
-        {
+        if self.markers.iter().any(|m| signal_path(m) == path) {
             boost += 8;
         }
-        if self
-            .incomplete
-            .iter()
-            .any(|m| signal_path(m) == path)
-        {
+        if self.incomplete.iter().any(|m| signal_path(m) == path) {
             boost += 8;
         }
-        if self
-            .thin_tests
-            .iter()
-            .any(|m| signal_path(m) == path)
-        {
+        if self.thin_tests.iter().any(|m| signal_path(m) == path) {
             boost += 4;
         }
         if self.seed_matched.iter().any(|p| p == path) {
@@ -276,7 +268,9 @@ pub fn format_walk_memory_section(ctx: &CodeContext) -> String {
         }
     }
     if !ctx.fail_notes.is_empty() {
-        out.push_str("Failed verify / apply notes (do not retry the same broken approach blindly):\n");
+        out.push_str(
+            "Failed verify / apply notes (do not retry the same broken approach blindly):\n",
+        );
         for t in &ctx.fail_notes {
             out.push_str(&format!("- {t}\n"));
         }
@@ -290,19 +284,55 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
 ];
 
 const DENIED_DIRS: &[&str] = &[
-    "node_modules", "target", "dist", "build", "out", "vendor", "coverage", "__pycache__", "venv",
-    "env", "secrets", "secret", "credentials", "private", "pods", "deriveddata", "bin", "obj",
-    "generated", "gen", "third_party",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+    "coverage",
+    "__pycache__",
+    "venv",
+    "env",
+    "secrets",
+    "secret",
+    "credentials",
+    "private",
+    "pods",
+    "deriveddata",
+    "bin",
+    "obj",
+    "generated",
+    "gen",
+    "third_party",
 ];
 
 const DENIED_NAMES: &[&str] = &[
-    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "poetry.lock", "gemfile.lock",
-    "go.sum", "composer.lock", "pipfile.lock", "bun.lockb", "id_rsa", "id_ed25519",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "cargo.lock",
+    "poetry.lock",
+    "gemfile.lock",
+    "go.sum",
+    "composer.lock",
+    "pipfile.lock",
+    "bun.lockb",
+    "id_rsa",
+    "id_ed25519",
 ];
 
 const DENIED_NAME_PARTS: &[&str] = &[
-    "secret", "credential", "password", "passwd", "apikey", "api_key", "access_token", ".min.",
-    ".pem", ".key",
+    "secret",
+    "credential",
+    "password",
+    "passwd",
+    "apikey",
+    "api_key",
+    "access_token",
+    ".min.",
+    ".pem",
+    ".key",
 ];
 
 /// Known project signal files summarized for the recommender (still default-deny on path shape).
@@ -346,11 +376,7 @@ pub fn is_path_allowed(path: &str) -> bool {
     if !path_components_safe(path) {
         return false;
     }
-    let name = path
-        .rsplit('/')
-        .next()
-        .unwrap_or(path)
-        .to_lowercase();
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
     match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => ALLOWED_EXTENSIONS.contains(&ext),
         _ => false,
@@ -362,11 +388,7 @@ pub fn is_manifest_path(path: &str) -> bool {
     if !path_components_safe(path) {
         return false;
     }
-    let name = path
-        .rsplit('/')
-        .next()
-        .unwrap_or(path)
-        .to_lowercase();
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
     MANIFEST_NAMES.contains(&name.as_str())
 }
 
@@ -394,7 +416,9 @@ pub fn looks_secret(text: &str) -> bool {
     let mut i = 0;
     while i + 3 < bytes.len() {
         if bytes[i..].starts_with(b"sk-")
-            && run(i + 3, 20, &|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && run(i + 3, 20, &|b| {
+                b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+            })
         {
             return true;
         }
@@ -432,7 +456,9 @@ pub fn resolve_regular_file(root: &Path, rel: &str) -> AppResult<PathBuf> {
         let last = i + 1 == comps.len();
         if last {
             if !meta.is_file() {
-                return Err(AppError::UnsafeGitState(format!("{rel} is not a regular file")));
+                return Err(AppError::UnsafeGitState(format!(
+                    "{rel} is not a regular file"
+                )));
             }
             #[cfg(unix)]
             {
@@ -453,7 +479,9 @@ pub fn resolve_regular_file(root: &Path, rel: &str) -> AppResult<PathBuf> {
         .canonicalize()
         .map_err(|e| AppError::UnsafeGitState(format!("cannot resolve {rel}: {e}")))?;
     if !canon.starts_with(&root_canon) {
-        return Err(AppError::UnsafeGitState(format!("{rel} escapes the repository")));
+        return Err(AppError::UnsafeGitState(format!(
+            "{rel} escapes the repository"
+        )));
     }
     Ok(cur)
 }
@@ -465,7 +493,9 @@ pub fn read_regular_file(root: &Path, rel: &str, limit: usize) -> AppResult<Vec<
     let mut buf = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut buf)?;
     if buf.len() > limit {
-        return Err(AppError::UnsafeGitState(format!("{rel} exceeds the size limit")));
+        return Err(AppError::UnsafeGitState(format!(
+            "{rel} exceeds the size limit"
+        )));
     }
     Ok(buf)
 }
@@ -724,11 +754,7 @@ fn summarize_readme(text: &str) -> String {
 
 /// Build a short structured summary for a known manifest / README.
 pub fn summarize_manifest(path: &str, text: &str) -> String {
-    let name = path
-        .rsplit('/')
-        .next()
-        .unwrap_or(path)
-        .to_lowercase();
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
     let raw = match name.as_str() {
         "package.json" => summarize_package_json(text),
         "cargo.toml" => summarize_cargo_toml(text),
@@ -746,10 +772,7 @@ pub fn summarize_manifest(path: &str, text: &str) -> String {
 /// Recent commit subjects only (`%s`); empty on failure / unborn repo.
 pub fn recent_commit_subjects(root: &Path, limit: usize) -> Vec<String> {
     let n = limit.clamp(1, 32);
-    let Ok(out) = git::run_git_utf8(
-        Some(root),
-        &["log", &format!("-{n}"), "--format=%s"],
-    ) else {
+    let Ok(out) = git::run_git_utf8(Some(root), &["log", &format!("-{n}"), "--format=%s"]) else {
         return Vec::new();
     };
     out.lines()
@@ -778,18 +801,17 @@ pub fn is_test_path(path: &str) -> bool {
         if *c == "__tests__" || *c == "tests" || *c == "test" || c.starts_with("test") {
             return true;
         }
-        if i + 1 == comps.len() {
-            if c.contains(".test.")
+        if i + 1 == comps.len()
+            && (c.contains(".test.")
                 || c.contains(".spec.")
                 || c.ends_with("_test.rs")
                 || c.ends_with("_test.py")
                 || c.ends_with("_test.go")
                 || c.ends_with("_test.ts")
                 || c.ends_with("_test.js")
-                || c.starts_with("test_")
-            {
-                return true;
-            }
+                || c.starts_with("test_"))
+        {
+            return true;
         }
     }
     false
@@ -800,17 +822,11 @@ pub fn recent_touched_files(root: &Path, allowlisted: &[String]) -> Vec<String> 
     let n = MAX_RECENT_COMMITS_FOR_NAMES;
     let Ok(out) = git::run_git_utf8(
         Some(root),
-        &[
-            "log",
-            &format!("-{n}"),
-            "--name-only",
-            "--pretty=format:",
-        ],
+        &["log", &format!("-{n}"), "--name-only", "--pretty=format:"],
     ) else {
         return Vec::new();
     };
-    let allow: std::collections::HashSet<&str> =
-        allowlisted.iter().map(String::as_str).collect();
+    let allow: std::collections::HashSet<&str> = allowlisted.iter().map(String::as_str).collect();
     let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
     for line in out.lines() {
@@ -832,11 +848,9 @@ fn word_boundary_marker(line: &str, needle: &str) -> bool {
     let Some(idx) = line.find(needle) else {
         return false;
     };
-    let before_ok = idx == 0
-        || !line.as_bytes()[idx - 1].is_ascii_alphanumeric();
+    let before_ok = idx == 0 || !line.as_bytes()[idx - 1].is_ascii_alphanumeric();
     let after = idx + needle.len();
-    let after_ok = after >= line.len()
-        || !line.as_bytes()[after].is_ascii_alphanumeric();
+    let after_ok = after >= line.len() || !line.as_bytes()[after].is_ascii_alphanumeric();
     before_ok && after_ok
 }
 
@@ -881,7 +895,10 @@ fn probe_test_scripts(manifests: &[ManifestSummary]) -> Vec<String> {
                 hints.push(format!("{} declares a test-related script", m.path));
             }
             "cargo.toml" if s.contains("dev-dependencies") || m.summary.contains("[[test]]") => {
-                hints.push(format!("{} has test/dev-dependencies configuration", m.path));
+                hints.push(format!(
+                    "{} has test/dev-dependencies configuration",
+                    m.path
+                ));
             }
             _ => {}
         }
@@ -1281,7 +1298,10 @@ tokio = { version = "1" }
         .unwrap();
         git(p, &["add", "."]);
         git(p, &["commit", "-m", "init navigation helpers"]);
-        git(p, &["commit", "--allow-empty", "-m", "chore: empty follow-up"]);
+        git(
+            p,
+            &["commit", "--allow-empty", "-m", "chore: empty follow-up"],
+        );
 
         let head = git::head_commit(p).unwrap();
         let ctx = build_context(
@@ -1307,7 +1327,9 @@ tokio = { version = "1" }
         assert!(ctx.manifests.iter().any(|m| m.path == "README.md"));
         assert!(ctx.manifests.iter().any(|m| m.path == "package.json"));
         assert!(ctx.manifests.iter().any(|m| {
-            m.path == "package.json" && m.summary.contains("name=demo") && m.summary.contains("test")
+            m.path == "package.json"
+                && m.summary.contains("name=demo")
+                && m.summary.contains("test")
         }));
         assert!(!ctx.recent_commits.is_empty());
         assert!(ctx

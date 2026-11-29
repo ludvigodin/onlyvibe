@@ -54,12 +54,7 @@ impl Database {
         Ok(())
     }
 
-    pub fn board_inbox(
-        &self,
-        walk_id: &str,
-        agent: &str,
-        compact: bool,
-    ) -> AppResult<Vec<String>> {
+    pub fn board_inbox(&self, walk_id: &str, agent: &str, compact: bool) -> AppResult<Vec<String>> {
         self.board_seen(walk_id, agent)?;
         let cursor: i64 = self
             .conn
@@ -380,10 +375,7 @@ impl Database {
             )
             .optional()?;
         if let Some(tid) = task_id {
-            tx.execute(
-                "DELETE FROM board_locks WHERE task_id=?1",
-                params![tid],
-            )?;
+            tx.execute("DELETE FROM board_locks WHERE task_id=?1", params![tid])?;
             tx.execute(
                 "UPDATE board_tasks SET status='failed', owner=NULL, lease=NULL WHERE id=?1",
                 params![tid],
@@ -455,7 +447,9 @@ impl Database {
                     continue;
                 }
                 if p == ".." {
-                    return Err(AppError::msg("lock paths must be relative to the repository"));
+                    return Err(AppError::msg(
+                        "lock paths must be relative to the repository",
+                    ));
                 }
                 parts.push(p);
             }
@@ -466,7 +460,9 @@ impl Database {
             }
         };
         if path.starts_with('/') {
-            return Err(AppError::msg("lock paths must be relative to the repository"));
+            return Err(AppError::msg(
+                "lock paths must be relative to the repository",
+            ));
         }
         Ok(path)
     }
@@ -481,11 +477,10 @@ impl Database {
 
     pub fn board_active_lock_paths(&self, walk_id: &str) -> AppResult<HashSet<String>> {
         let n = now_ms();
-        self.conn
-            .execute(
-                "DELETE FROM board_locks WHERE walk_id=?1 AND until < ?2",
-                params![walk_id, n],
-            )?;
+        self.conn.execute(
+            "DELETE FROM board_locks WHERE walk_id=?1 AND until < ?2",
+            params![walk_id, n],
+        )?;
         let mut stmt = self
             .conn
             .prepare("SELECT path FROM board_locks WHERE walk_id=?1")?;
@@ -498,12 +493,7 @@ impl Database {
     }
 
     /// Grant all-or-nothing locks for `paths` to `task_id`. Returns Err on conflict.
-    pub fn board_lock_paths(
-        &self,
-        walk_id: &str,
-        task_id: i64,
-        paths: &[String],
-    ) -> AppResult<()> {
+    pub fn board_lock_paths(&self, walk_id: &str, task_id: i64, paths: &[String]) -> AppResult<()> {
         let n = now_ms();
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(

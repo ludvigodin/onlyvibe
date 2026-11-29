@@ -1,12 +1,9 @@
 import { useEffect, useMemo, useRef } from "react";
-import type { BoardMessage } from "../../services/tauri";
-import { useGameStore } from "../../stores/gameStore";
-import { flowHub } from "./flowHub";
-import { WORLD_PX } from "./wordCloudMath";
+import type { BoardMessage } from "../services/tauri";
+import { useGameStore } from "../stores/gameStore";
 
 const MAX_BUBBLES = 6;
 
-/** Council / implement chat only — not recommender spawn noise. */
 const COUNCIL_CHANNELS = new Set([
   "plan",
   "verify",
@@ -25,37 +22,22 @@ function formatBubble(m: BoardMessage): string {
   return `${agent}: ${text}`.slice(0, 64);
 }
 
-/** Stack council chat above the org on the DOM map. */
-export function CouncilBubbles() {
+/** Council chips anchored to screen center (player is always centered). */
+export function CouncilBubblesScreen() {
   const root = useRef<HTMLDivElement>(null);
   const boardFeed = useGameStore((s) => s.boardFeed);
   const mutating = useGameStore((s) => s.mutating);
-  const position = useGameStore((s) => s.position);
   const refreshBoardFeed = useGameStore((s) => s.refreshBoardFeed);
   const sessionId = useGameStore((s) => s.sessionId);
-  const refreshEpoch = useGameStore((s) => s.refreshEpoch);
-  const feedPollEpoch = useGameStore((s) => s.feedPollEpoch);
+  const _refreshEpoch = useGameStore((s) => s.refreshEpoch);
+  const _feedPollEpoch = useGameStore((s) => s.feedPollEpoch);
 
   useEffect(() => {
     if (!sessionId || !mutating) return;
     void refreshBoardFeed();
     const id = window.setInterval(() => void refreshBoardFeed(), 800);
     return () => window.clearInterval(id);
-  }, [sessionId, refreshEpoch, feedPollEpoch, mutating, refreshBoardFeed]);
-
-  useEffect(() => {
-    let raf = 0;
-    const tick = () => {
-      raf = requestAnimationFrame(tick);
-      if (!root.current) return;
-      const x = flowHub.ready ? flowHub.x : position[0];
-      const z = flowHub.ready ? flowHub.z : position[2];
-      root.current.style.left = `${x * WORLD_PX}px`;
-      root.current.style.top = `${z * WORLD_PX}px`;
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [position]);
+  }, [sessionId, mutating, refreshBoardFeed]);
 
   const msgs = useMemo(() => {
     return boardFeed
@@ -66,14 +48,7 @@ export function CouncilBubbles() {
   if (!mutating || !msgs.length) return null;
 
   return (
-    <div
-      ref={root}
-      className="map-council"
-      style={{
-        left: position[0] * WORLD_PX,
-        top: position[2] * WORLD_PX,
-      }}
-    >
+    <div ref={root} className="liquid-council" aria-live="polite">
       {msgs.map((m) => (
         <div key={m.id} className="map-council-chip">
           {formatBubble(m)}

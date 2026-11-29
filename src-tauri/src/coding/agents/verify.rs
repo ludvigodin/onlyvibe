@@ -37,13 +37,23 @@ pub fn commands_for(repo_path: &str, plan: &AgreedPlan) -> Vec<Vec<String>> {
 
 fn detect_default_commands(root: &Path) -> Vec<Vec<String>> {
     if root.join("Cargo.toml").is_file() {
-        return vec![vec!["cargo".into(), "test".into(), "--".into(), "--nocapture".into()]];
+        return vec![vec![
+            "cargo".into(),
+            "test".into(),
+            "--".into(),
+            "--nocapture".into(),
+        ]];
     }
     if root.join("package.json").is_file() {
         // Prefer npm test when a test script exists; otherwise build if present.
         if let Ok(text) = fs::read_to_string(root.join("package.json")) {
             if text.contains("\"test\"") {
-                return vec![vec!["npm".into(), "test".into(), "--".into(), "--passWithNoTests".into()]];
+                return vec![vec![
+                    "npm".into(),
+                    "test".into(),
+                    "--".into(),
+                    "--passWithNoTests".into(),
+                ]];
             }
             if text.contains("\"build\"") {
                 return vec![vec!["npm".into(), "run".into(), "build".into()]];
@@ -88,12 +98,7 @@ pub fn run(
         let label = argv.join(" ");
         {
             let db = state.db.lock();
-            db.board_post(
-                walk_id,
-                "verifier",
-                "verify",
-                &format!("Running: {label}"),
-            )?;
+            db.board_post(walk_id, "verifier", "verify", &format!("Running: {label}"))?;
         }
         let outcome = run_one(repo_path, argv)?;
         details.push(format!("$ {label}\n{}", outcome.detail));
@@ -131,7 +136,10 @@ fn run_one(repo_path: &str, argv: &[String]) -> AppResult<VerifyResult> {
         if part.is_empty() || part.contains('\0') {
             return Err(AppError::msg("invalid verify argv"));
         }
-        if part.chars().any(|c| matches!(c, ';' | '|' | '&' | '`' | '\n' | '\r')) {
+        if part
+            .chars()
+            .any(|c| matches!(c, ';' | '|' | '&' | '`' | '\n' | '\r'))
+        {
             return Err(AppError::msg(format!(
                 "verify command rejected unsafe token: {part}"
             )));
@@ -250,7 +258,11 @@ mod tests {
     #[test]
     fn detects_cargo_and_respects_plan_verify() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"t\"\nversion=\"0.1.0\"\n").unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname=\"t\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
         let plan = AgreedPlan {
             goal: "g".into(),
             steps: vec![],

@@ -38,10 +38,16 @@ function preferServerStatus(prev: WorldObject, next: WorldObject): WorldObject {
     return next;
   }
   if (prev.type === "action" && next.type === "action") {
-    if (CLIENT_ONLY_ACTION.has(prev.status) && !CLIENT_ONLY_ACTION.has(next.status)) {
+    if (
+      CLIENT_ONLY_ACTION.has(prev.status) &&
+      !CLIENT_ONLY_ACTION.has(next.status)
+    ) {
       return next;
     }
-    if (CLIENT_ONLY_ACTION.has(next.status) && !CLIENT_ONLY_ACTION.has(prev.status)) {
+    if (
+      CLIENT_ONLY_ACTION.has(next.status) &&
+      !CLIENT_ONLY_ACTION.has(prev.status)
+    ) {
       return prev;
     }
     return next;
@@ -57,7 +63,8 @@ export function mergeWorldObjects(
   const map = new Map<string, WorldObject>();
   for (const obj of existing) {
     if (tombstones.has(obj.id)) continue;
-    if (obj.type === "proposal" && (obj.collected || obj.status === "stale")) continue;
+    if (obj.type === "proposal" && (obj.collected || obj.status === "stale"))
+      continue;
     map.set(obj.id, obj);
   }
   for (const obj of incoming) {

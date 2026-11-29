@@ -78,13 +78,11 @@ fn commit_locked(
     repo_id: &str,
     fault: Option<CommitFault>,
 ) -> AppResult<ExecuteActionResult> {
-    let reply = |success: bool,
-                 hash: Option<String>,
-                 message: String|
-     -> AppResult<ExecuteActionResult> {
-        let (score, pending) = current_counts(state, session_id)?;
-        Ok(result(success, hash, message, Some(score), Some(pending)))
-    };
+    let reply =
+        |success: bool, hash: Option<String>, message: String| -> AppResult<ExecuteActionResult> {
+            let (score, pending) = current_counts(state, session_id)?;
+            Ok(result(success, hash, message, Some(score), Some(pending)))
+        };
 
     // 1. Recover unfinished journals / batches first.
     if let Some(msg) = reconcile_walk(state, session_id)? {
@@ -96,11 +94,7 @@ fn commit_locked(
             .ok_or_else(|| AppError::NotFound("walk not found".into()))?
     };
     if !walk.consent_commit {
-        return reply(
-            false,
-            None,
-            "This walk is not authorized to commit".into(),
-        );
+        return reply(false, None, "This walk is not authorized to commit".into());
     }
     if let Err(e) = sync_head_if_clean(state, &walk) {
         return reply(false, None, e.to_string());
@@ -129,8 +123,12 @@ fn commit_locked(
 
     // 3. Resume the same frozen batch, or freeze a new one.
     let batch = if let Some(existing) = open.into_iter().next() {
-        let same_paths =
-            check.dirty_paths == existing.expected_paths.iter().cloned().collect::<HashSet<_>>();
+        let same_paths = check.dirty_paths
+            == existing
+                .expected_paths
+                .iter()
+                .cloned()
+                .collect::<HashSet<_>>();
         let same_hashes = existing
             .expected_hashes
             .iter()

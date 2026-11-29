@@ -65,8 +65,7 @@ impl WorldObjectDto {
 
 impl From<&ObjectRow> for WorldObjectDto {
     fn from(obj: &ObjectRow) -> Self {
-        let related: Vec<String> =
-            serde_json::from_str(&obj.related_to).unwrap_or_default();
+        let related: Vec<String> = serde_json::from_str(&obj.related_to).unwrap_or_default();
         Self {
             id: obj.id.clone(),
             object_type: obj.object_type.clone(),
@@ -140,7 +139,8 @@ pub(crate) fn find_fog_rim_position(
         .map(|(ax, az)| (ax - cx).atan2(az - cz))
         .unwrap_or(0.0);
     for attempt in 0..48 {
-        let jitter = (stable_f64(seed, &format!("{key}-{attempt}-a")) - 0.5) * std::f64::consts::TAU;
+        let jitter =
+            (stable_f64(seed, &format!("{key}-{attempt}-a")) - 0.5) * std::f64::consts::TAU;
         let angle = if affinity.is_some() {
             // Stay near the neighbor cluster (±~50°) while still exploring the rim.
             base_angle + jitter * 0.28
@@ -148,7 +148,8 @@ pub(crate) fn find_fog_rim_position(
             std::f64::consts::TAU * stable_f64(seed, &format!("{key}-{attempt}-full"))
         };
         let radius = RIM_MIN_RADIUS
-            + stable_f64(seed, &format!("{key}-{attempt}-r")) * (RIM_MAX_RADIUS - RIM_MIN_RADIUS).max(0.5);
+            + stable_f64(seed, &format!("{key}-{attempt}-r"))
+                * (RIM_MAX_RADIUS - RIM_MIN_RADIUS).max(0.5);
         let px = cx + radius * angle.sin();
         let pz = cz + radius * angle.cos();
         let clear_of_zones = avoid

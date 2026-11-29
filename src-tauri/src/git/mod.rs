@@ -290,23 +290,24 @@ pub struct StatusEntry {
 
 impl StatusEntry {
     pub fn is_unmerged(&self) -> bool {
-        matches!((self.x, self.y), ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D'))
+        matches!(
+            (self.x, self.y),
+            ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')
+        )
     }
 
     /// In-place content change vs HEAD (`" M"`, `"M "`, or `"MM"`). Renames, deletes,
     /// untracked paths, and type changes are not included — those are never OnlyVibe-owned.
     pub fn is_in_place_modification(&self) -> bool {
-        self.orig_path.is_none()
-            && matches!(
-                (self.x, self.y),
-                (' ', 'M') | ('M', ' ') | ('M', 'M')
-            )
+        self.orig_path.is_none() && matches!((self.x, self.y), (' ', 'M') | ('M', ' ') | ('M', 'M'))
     }
 }
 
 fn utf8_path(bytes: &[u8]) -> AppResult<String> {
     String::from_utf8(bytes.to_vec()).map_err(|_| {
-        AppError::UnsafeGitState("repository contains a non-UTF-8 path, which is unsupported".into())
+        AppError::UnsafeGitState(
+            "repository contains a non-UTF-8 path, which is unsupported".into(),
+        )
     })
 }
 
@@ -320,7 +321,9 @@ pub fn status_entries(root: &Path) -> AppResult<Vec<StatusEntry>> {
     let mut entries = Vec::new();
     while let Some(tok) = tokens.next() {
         if tok.len() < 4 || tok[2] != b' ' {
-            return Err(AppError::UnsafeGitState("unparseable git status output".into()));
+            return Err(AppError::UnsafeGitState(
+                "unparseable git status output".into(),
+            ));
         }
         let x = tok[0] as char;
         let y = tok[1] as char;
@@ -370,7 +373,9 @@ pub fn ls_files_stage(root: &Path, only: Option<&[&str]>) -> AppResult<Vec<Index
         let mut parts = meta.split(' ');
         let (Some(mode), Some(hash), Some(stage)) = (parts.next(), parts.next(), parts.next())
         else {
-            return Err(AppError::UnsafeGitState("unparseable ls-files entry".into()));
+            return Err(AppError::UnsafeGitState(
+                "unparseable ls-files entry".into(),
+            ));
         };
         entries.push(IndexEntry {
             mode: mode.into(),
@@ -417,7 +422,9 @@ pub fn head_ref(root: &Path) -> AppResult<String> {
                 .trim()
                 .to_string();
             if !r.starts_with("refs/heads/") {
-                return Err(AppError::UnsafeGitState(format!("unsupported HEAD ref {r}")));
+                return Err(AppError::UnsafeGitState(format!(
+                    "unsupported HEAD ref {r}"
+                )));
             }
             Ok(r)
         }
@@ -532,10 +539,14 @@ fn coding_inspection(path: &Path) -> AppResult<(CodingRepoInfo, Vec<String>)> {
         ));
     }
     if run_git_utf8(Some(&root), &["rev-parse", "--is-bare-repository"])? == "true" {
-        return Err(AppError::InvalidRepository("bare repositories are not supported".into()));
+        return Err(AppError::InvalidRepository(
+            "bare repositories are not supported".into(),
+        ));
     }
     let head = head_commit(&root).map_err(|_| {
-        AppError::UnsafeGitState("repository has no commits yet; make an initial commit first".into())
+        AppError::UnsafeGitState(
+            "repository has no commits yet; make an initial commit first".into(),
+        )
     })?;
     let branch_ref = head_ref(&root)?;
     let branch = branch_ref.trim_start_matches("refs/heads/").to_string();
@@ -636,8 +647,8 @@ fn bootstrap_dir_empty(dir: &Path) -> AppResult<bool> {
     for entry in fs::read_dir(dir)
         .map_err(|e| AppError::InvalidRepository(format!("cannot read directory: {e}")))?
     {
-        let entry =
-            entry.map_err(|e| AppError::InvalidRepository(format!("cannot read directory: {e}")))?;
+        let entry = entry
+            .map_err(|e| AppError::InvalidRepository(format!("cannot read directory: {e}")))?;
         let name = entry.file_name();
         if name == *".git" {
             continue;
@@ -701,13 +712,11 @@ pub fn probe_coding_path(path: &Path) -> AppResult<CodingPathProbe> {
     let path_str = canonical.to_string_lossy().to_string();
 
     match inspect_coding_repository(&canonical) {
-        Ok(_) => {
-            return Ok(CodingPathProbe {
-                status: "ready".into(),
-                path: path_str,
-                message: None,
-            });
-        }
+        Ok(_) => Ok(CodingPathProbe {
+            status: "ready".into(),
+            path: path_str,
+            message: None,
+        }),
         Err(enroll_err) => match bootstrap_eligible(&canonical)? {
             None => Ok(CodingPathProbe {
                 status: "bootstrap".into(),
@@ -781,8 +790,7 @@ pub fn bootstrap_coding_repository(path: &Path, description: &str) -> AppResult<
         )));
     }
 
-    let needs_init =
-        run_git_utf8(Some(&canonical), &["rev-parse", "--show-toplevel"]).is_err();
+    let needs_init = run_git_utf8(Some(&canonical), &["rev-parse", "--show-toplevel"]).is_err();
     if needs_init {
         run_git_bytes(Some(&canonical), &["init"])?;
     }
@@ -797,14 +805,8 @@ pub fn bootstrap_coding_repository(path: &Path, description: &str) -> AppResult<
     fs::write(&idea_path, body.as_bytes())
         .map_err(|e| AppError::msg(format!("cannot write {BOOTSTRAP_IDEA_FILE}: {e}")))?;
 
-    run_git_bytes(
-        Some(&canonical),
-        &["add", "--", BOOTSTRAP_IDEA_FILE],
-    )?;
-    run_git_bytes(
-        Some(&canonical),
-        &["commit", "-m", "Initial commit"],
-    )?;
+    run_git_bytes(Some(&canonical), &["add", "--", BOOTSTRAP_IDEA_FILE])?;
+    run_git_bytes(Some(&canonical), &["commit", "-m", "Initial commit"])?;
     // Clear racy-git false dirties right after the first commit.
     let _ = run_git_output(Some(&canonical), &["update-index", "--refresh"]);
 
@@ -913,7 +915,9 @@ pub fn verify_source_commit(
             .ok_or_else(|| AppError::ActionFailed(format!("no expected hash for {path}")))?;
         let got = blob_sha256(repo, hash, path)?;
         if &got != want {
-            return fail(format!("committed content of {path} differs from the ledger"));
+            return fail(format!(
+                "committed content of {path} differs from the ledger"
+            ));
         }
     }
     Ok(())
@@ -958,8 +962,17 @@ mod tests {
     }
 
     fn git_ok(repo: &Path, args: &[&str]) -> String {
-        let out = Command::new("git").args(args).current_dir(repo).output().unwrap();
-        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
@@ -1030,17 +1043,31 @@ mod tests {
         assert!(commit_message(&repo, &hash).unwrap().ends_with(trailer));
 
         // Other work is untouched and still uncommitted.
-        assert_eq!(fs::read_to_string(repo.join("b.rs")).unwrap(), "fn b() { user() }\n");
+        assert_eq!(
+            fs::read_to_string(repo.join("b.rs")).unwrap(),
+            "fn b() { user() }\n"
+        );
         let status = git_ok(&repo, &["status", "--porcelain"]);
         assert!(status.contains("b.rs") && status.contains("scratch.txt"));
         assert!(!status.contains("a.rs"));
 
         // Wrong expectations fail closed.
-        assert!(verify_source_commit(&repo, &hash, &parent, &["b.rs".to_string()], &hashes).is_err());
-        assert!(verify_source_commit(&repo, &hash, "0".repeat(40).as_str(), &["a.rs".to_string()], &hashes).is_err());
+        assert!(
+            verify_source_commit(&repo, &hash, &parent, &["b.rs".to_string()], &hashes).is_err()
+        );
+        assert!(verify_source_commit(
+            &repo,
+            &hash,
+            "0".repeat(40).as_str(),
+            &["a.rs".to_string()],
+            &hashes
+        )
+        .is_err());
         let mut wrong = BTreeMap::new();
         wrong.insert("a.rs".to_string(), sha256_hex(b"other"));
-        assert!(verify_source_commit(&repo, &hash, &parent, &["a.rs".to_string()], &wrong).is_err());
+        assert!(
+            verify_source_commit(&repo, &hash, &parent, &["a.rs".to_string()], &wrong).is_err()
+        );
     }
 
     #[test]
@@ -1049,7 +1076,9 @@ mod tests {
         fs::write(repo.join("new file.txt"), "x\n").unwrap();
         git_ok(&repo, &["mv", "README.md", "READ.md"]);
         let entries = status_entries(&repo).unwrap();
-        assert!(entries.iter().any(|e| e.path == "new file.txt" && e.x == '?'));
+        assert!(entries
+            .iter()
+            .any(|e| e.path == "new file.txt" && e.x == '?'));
         assert!(entries
             .iter()
             .any(|e| e.path == "READ.md" && e.orig_path.as_deref() == Some("README.md")));

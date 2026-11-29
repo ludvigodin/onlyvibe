@@ -171,14 +171,7 @@ fn opencode_run(
         prompt.push_str(fb);
     }
     let mut child = Command::new(&bin)
-        .args([
-            "run",
-            "--auto",
-            "--standalone",
-            "--format",
-            "json",
-            &prompt,
-        ])
+        .args(["run", "--auto", "--standalone", "--format", "json", &prompt])
         .current_dir(repo_path)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -192,9 +185,7 @@ fn opencode_run(
                 if status.success() {
                     return Ok(());
                 }
-                return Err(AppError::msg(format!(
-                    "opencode exited with {status}"
-                )));
+                return Err(AppError::msg(format!("opencode exited with {status}")));
             }
             Ok(None) if std::time::Instant::now() > deadline => {
                 let _ = child.kill();
@@ -249,12 +240,7 @@ fn which_opencode_well_known() -> Option<PathBuf> {
     ];
     #[cfg(not(windows))]
     let candidates = [home.join(".opencode").join("bin").join("opencode")];
-    for c in candidates {
-        if c.is_file() {
-            return Some(c);
-        }
-    }
-    None
+    candidates.into_iter().find(|c| c.is_file())
 }
 
 fn first_nonempty_path_line(bytes: &[u8]) -> Option<PathBuf> {

@@ -4,14 +4,20 @@ import {
   clearOpenAiKey,
   getOpenAiKeyStatus,
   getOpenCodePreflight,
-  pickRepositoryDirectory,
-  setOpenAiKey,
   type OpenAiKeyStatus,
   type OpenCodePreflight,
+  pickRepositoryDirectory,
+  setOpenAiKey,
 } from "../services/tauri";
 import { useGameStore } from "../stores/gameStore";
 
-type FlowStep = "welcome" | "bootstrap" | "project" | "connect" | "permissions" | "intention";
+type FlowStep =
+  | "welcome"
+  | "bootstrap"
+  | "project"
+  | "connect"
+  | "permissions"
+  | "intention";
 
 function folderName(path: string): string {
   const parts = path.replace(/[/\\]+$/, "").split(/[/\\]/);
@@ -19,7 +25,13 @@ function folderName(path: string): string {
 }
 
 /** Progress dots for the enrolled path (bootstrap is a side step before project). */
-const STEPS: FlowStep[] = ["welcome", "project", "connect", "permissions", "intention"];
+const STEPS: FlowStep[] = [
+  "welcome",
+  "project",
+  "connect",
+  "permissions",
+  "intention",
+];
 
 export function StartScreen() {
   const repository = useGameStore((s) => s.repository);
@@ -35,12 +47,17 @@ export function StartScreen() {
   const [gitReady, setGitReady] = useState(false);
   const [gitError, setGitError] = useState<string | null>(null);
   const [seed, setSeed] = useState("Improve navigation");
-  const [step, setStep] = useState<FlowStep>(repository ? "project" : "welcome");
+  const [step, setStep] = useState<FlowStep>(
+    repository ? "project" : "welcome",
+  );
   const [consentUpload, setConsentUpload] = useState(false);
   const [consentApply, setConsentApply] = useState(false);
   const [consentCommit, setConsentCommit] = useState(false);
-  const [openAiStatus, setOpenAiStatus] = useState<OpenAiKeyStatus>({ configured: false });
-  const [openCodePreflight, setOpenCodePreflight] = useState<OpenCodePreflight | null>(null);
+  const [openAiStatus, setOpenAiStatus] = useState<OpenAiKeyStatus>({
+    configured: false,
+  });
+  const [openCodePreflight, setOpenCodePreflight] =
+    useState<OpenCodePreflight | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyMessage, setKeyMessage] = useState<string | null>(null);
@@ -48,7 +65,10 @@ export function StartScreen() {
   const [pendingPath, setPendingPath] = useState<string | null>(null);
   const [buildDescription, setBuildDescription] = useState("");
 
-  const stepIndex = Math.max(0, STEPS.indexOf(step === "bootstrap" ? "welcome" : step));
+  const stepIndex = Math.max(
+    0,
+    STEPS.indexOf(step === "bootstrap" ? "welcome" : step),
+  );
 
   useEffect(() => {
     if (repository && step === "welcome") setStep("project");
@@ -69,7 +89,9 @@ export function StartScreen() {
       .catch(() => setOpenAiStatus({ configured: false }));
     void getOpenCodePreflight()
       .then(setOpenCodePreflight)
-      .catch(() => setOpenCodePreflight({ fixtureMode: false, available: false }));
+      .catch(() =>
+        setOpenCodePreflight({ fixtureMode: false, available: false }),
+      );
   }, []);
 
   const projectLabel = useMemo(
@@ -194,7 +216,11 @@ export function StartScreen() {
                 <span
                   key={id}
                   className={
-                    i === stepIndex ? "dot active" : i < stepIndex ? "dot done" : "dot"
+                    i === stepIndex
+                      ? "dot active"
+                      : i < stepIndex
+                        ? "dot done"
+                        : "dot"
                   }
                   aria-current={i === stepIndex ? "step" : undefined}
                 />
@@ -207,8 +233,8 @@ export function StartScreen() {
           <section className="step step-hero">
             <h1>OnlyVibe</h1>
             <p className="lede">
-              Choose a project, set a goal, then walk into ideas to apply them. Commit
-              when you&apos;re ready.
+              Choose a project, set a goal, then walk into ideas to apply them.
+              Commit when you&apos;re ready.
             </p>
 
             {gitError && (
@@ -235,8 +261,9 @@ export function StartScreen() {
             </header>
             <h1>What do you want to build?</h1>
             <p className="lede">
-              This folder is empty, so OnlyVibe will create <code>idea.txt</code>, make
-              the first Git commit, then you can walk to grow it.
+              This folder is empty, so OnlyVibe will create{" "}
+              <code>idea.txt</code>, make the first Git commit, then you can
+              walk to grow it.
             </p>
 
             <div className="project-card">
@@ -259,7 +286,12 @@ export function StartScreen() {
             />
 
             <div className="row">
-              <button type="button" className="ghost" disabled={busy} onClick={goBack}>
+              <button
+                type="button"
+                className="ghost"
+                disabled={busy}
+                onClick={goBack}
+              >
                 Back
               </button>
               <button
@@ -277,8 +309,8 @@ export function StartScreen() {
           <section className="step">
             <h1>Your project</h1>
             <p className="lede">
-              OnlyVibe will suggest small edits inside this folder. It needs a clean Git
-              checkout on a named branch.
+              OnlyVibe will suggest small edits inside this folder. It needs a
+              clean Git checkout on a named branch.
             </p>
 
             <div className="project-card">
@@ -296,7 +328,9 @@ export function StartScreen() {
                   className="text-link resume-toggle"
                   onClick={() => setShowResume((v) => !v)}
                 >
-                  {showResume ? "Hide saved walks" : `Continue a saved walk (${repository.walks.length})`}
+                  {showResume
+                    ? "Hide saved walks"
+                    : `Continue a saved walk (${repository.walks.length})`}
                 </button>
                 {showResume && (
                   <div className="resume-list">
@@ -328,11 +362,7 @@ export function StartScreen() {
               >
                 Change folder
               </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={goNextFromProject}
-              >
+              <button type="button" disabled={busy} onClick={goNextFromProject}>
                 Continue
               </button>
             </div>
@@ -343,29 +373,37 @@ export function StartScreen() {
           <section className="step">
             <h1>Connect</h1>
             <p className="lede">
-              Coding walks use OpenAI to invent ideas and OpenCode to write them when you
-              walk in. Your API key stays on this device — never in the project.
+              Coding walks use OpenAI to invent ideas and OpenCode to write them
+              when you walk in. Your API key stays on this device — never in the
+              project.
             </p>
 
             <h2 className="field-label">OpenCode</h2>
             {openCodePreflight?.fixtureMode ? (
-              <div className="status-pill ok">Fixture mode — OpenCode not required</div>
+              <div className="status-pill ok">
+                Fixture mode — OpenCode not required
+              </div>
             ) : openCodePreflight?.available ? (
               <div className="status-pill ok">
                 OpenCode found
                 {openCodePreflight.path ? ` · ${openCodePreflight.path}` : ""}
               </div>
             ) : (
-              <div className="status-pill muted">OpenCode not found on PATH</div>
+              <div className="status-pill muted">
+                OpenCode not found on PATH
+              </div>
             )}
-            {openCodePreflight && !openCodePreflight.fixtureMode && !openCodePreflight.available && (
-              <p className="banner-inline bad" role="alert">
-                Install the OpenCode CLI (default <code>~/.opencode/bin</code>), put it on
-                PATH, or set <code>ONLYVIBE_OPENCODE</code> to its binary. Walking into ideas
-                will fail until OpenCode is available (unless you use{" "}
-                <code>ONLYVIBE_CODE_PROVIDER=fixture</code>).
-              </p>
-            )}
+            {openCodePreflight &&
+              !openCodePreflight.fixtureMode &&
+              !openCodePreflight.available && (
+                <p className="banner-inline bad" role="alert">
+                  Install the OpenCode CLI (default <code>~/.opencode/bin</code>
+                  ), put it on PATH, or set <code>ONLYVIBE_OPENCODE</code> to
+                  its binary. Walking into ideas will fail until OpenCode is
+                  available (unless you use{" "}
+                  <code>ONLYVIBE_CODE_PROVIDER=fixture</code>).
+                </p>
+              )}
 
             <h2 className="field-label">OpenAI</h2>
 
@@ -414,8 +452,8 @@ export function StartScreen() {
             {keyMessage && <p className="key-message">{keyMessage}</p>}
             {!openAiStatus.configured && (
               <p className="hint-soft">
-                You can continue without a key, but new ideas won’t generate until one is
-                saved.
+                You can continue without a key, but new ideas won’t generate
+                until one is saved.
               </p>
             )}
 
@@ -429,7 +467,10 @@ export function StartScreen() {
                   void getOpenCodePreflight()
                     .then(setOpenCodePreflight)
                     .catch(() =>
-                      setOpenCodePreflight({ fixtureMode: false, available: false }),
+                      setOpenCodePreflight({
+                        fixtureMode: false,
+                        available: false,
+                      }),
                     );
                   setStep("permissions");
                 }}
@@ -444,8 +485,8 @@ export function StartScreen() {
           <section className="step">
             <h1>A few permissions</h1>
             <p className="lede">
-              Turn these on so OnlyVibe can suggest edits, apply them when you walk in,
-              and commit when you choose.
+              Turn these on so OnlyVibe can suggest edits, apply them when you
+              walk in, and commit when you choose.
             </p>
 
             <label className="check">
@@ -456,7 +497,9 @@ export function StartScreen() {
               />
               <span>
                 <strong>Share code snippets</strong>
-                <em>Approved files may be sent to OpenAI to create proposals.</em>
+                <em>
+                  Approved files may be sent to OpenAI to create proposals.
+                </em>
               </span>
             </label>
             <label className="check">
@@ -467,7 +510,9 @@ export function StartScreen() {
               />
               <span>
                 <strong>Apply on contact</strong>
-                <em>Walking into an idea writes that exact change to your files.</em>
+                <em>
+                  Walking into an idea writes that exact change to your files.
+                </em>
               </span>
             </label>
             <label className="check">
@@ -478,7 +523,10 @@ export function StartScreen() {
               />
               <span>
                 <strong>Local commits</strong>
-                <em>Walking into Commit saves applied changes to Git on this machine.</em>
+                <em>
+                  Walking into Commit saves applied changes to Git on this
+                  machine.
+                </em>
               </span>
             </label>
 
@@ -501,15 +549,16 @@ export function StartScreen() {
           <section className="step">
             <h1>What’s the goal?</h1>
             <p className="lede">
-              Describe what you want to improve. Ideas nearby will follow this intention.
+              Describe what you want to improve. Ideas nearby will follow this
+              intention.
             </p>
 
             {openCodePreflight &&
               !openCodePreflight.fixtureMode &&
               !openCodePreflight.available && (
                 <p className="banner-inline bad" role="alert">
-                  OpenCode is still missing — you can start walking, but applying ideas will
-                  not work until it is installed.
+                  OpenCode is still missing — you can start walking, but
+                  applying ideas will not work until it is installed.
                 </p>
               )}
 

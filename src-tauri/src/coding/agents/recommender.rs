@@ -66,8 +66,8 @@ pub fn filter_likely_paths(
         if path.is_empty() || !context::is_path_allowed(&path) {
             continue;
         }
-        let exists = allowlisted.contains(&path)
-            || context::resolve_regular_file(root, &path).is_ok();
+        let exists =
+            allowlisted.contains(&path) || context::resolve_regular_file(root, &path).is_ok();
         if !exists {
             continue;
         }
@@ -109,7 +109,10 @@ pub fn run(state: &AppState, walk_id: &str, x: f64, z: f64, want: usize) -> AppR
             let hint = hint.trim();
             if !hint.is_empty() {
                 let line = format!("Adjacent hint (prefer related follow-ups):\n{hint}");
-                if !recent_applied.iter().any(|t| t.contains(hint.lines().next().unwrap_or(""))) {
+                if !recent_applied
+                    .iter()
+                    .any(|t| t.contains(hint.lines().next().unwrap_or("")))
+                {
                     recent_applied.insert(0, line);
                     if recent_applied.len() > context::MAX_WALK_MEMORY_APPLIED {
                         recent_applied.pop();
@@ -201,10 +204,8 @@ pub fn run(state: &AppState, walk_id: &str, x: f64, z: f64, want: usize) -> AppR
         let why = clean(&item.why, 240);
         let effort = normalize_effort(&item.effort);
         let likely_paths = filter_likely_paths(&item.likely_paths, root, &allowlisted);
-        let proposal_id = world::stable_id(
-            &walk.id,
-            &["recommend", &ctx.revision.to_string(), &title],
-        );
+        let proposal_id =
+            world::stable_id(&walk.id, &["recommend", &ctx.revision.to_string(), &title]);
         let Some(object) = world::place_proposal_object_affinity(
             &db,
             &fresh,
@@ -239,19 +240,16 @@ pub fn run(state: &AppState, walk_id: &str, x: f64, z: f64, want: usize) -> AppR
             occupied.push((object.position_x, object.position_z));
             batch_titles.push(row.title.clone());
             inserted += 1;
-            let _ = db.board_post(
-                &walk.id,
-                "recommender",
-                "recommend",
-                &row.title,
-            );
+            let _ = db.board_post(&walk.id, "recommender", "recommend", &row.title);
         }
         if inserted >= want {
             break;
         }
     }
     if inserted == 0 {
-        return Err(AppError::msg("the recommender returned no valid recommendations"));
+        return Err(AppError::msg(
+            "the recommender returned no valid recommendations",
+        ));
     }
     Ok(inserted)
 }
@@ -508,7 +506,10 @@ mod tests {
             root,
             &allow,
         );
-        assert_eq!(filtered, vec!["src/a.rs".to_string(), "README.md".to_string()]);
+        assert_eq!(
+            filtered,
+            vec!["src/a.rs".to_string(), "README.md".to_string()]
+        );
     }
 
     #[test]

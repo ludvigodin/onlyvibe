@@ -222,7 +222,10 @@ const ACTION_STATUSES = new Set(["available", "running", "failed"]);
 export function normalizeObject(dto: WorldObjectDto): WorldObject | null {
   if (dto.type === "action") {
     const status = dto.status ?? "available";
-    if (!ACTION_STATUSES.has(status) || (dto.command && dto.command !== "commit")) {
+    if (
+      !ACTION_STATUSES.has(status) ||
+      (dto.command && dto.command !== "commit")
+    ) {
       return null;
     }
     return {

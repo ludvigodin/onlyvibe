@@ -17,27 +17,30 @@ const WALK_COLUMNS: &str = "id, repository_id, seed, score, distance, position_x
 /// The stored mode plus the row. Only `coding` rows are ever returned to callers.
 fn walk_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, WalkRow)> {
     let mode: String = row.get(10)?;
-    Ok((mode, WalkRow {
-        id: row.get(0)?,
-        repository_id: row.get(1)?,
-        seed: row.get(2)?,
-        score: row.get(3)?,
-        distance: row.get(4)?,
-        position_x: row.get(5)?,
-        position_y: row.get(6)?,
-        position_z: row.get(7)?,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
-        pinned_ref: row.get(11)?,
-        expected_head: row.get(12)?,
-        workspace_revision: row.get(13)?,
-        consent_upload: row.get::<_, i64>(14)? != 0,
-        consent_apply: row.get::<_, i64>(15)? != 0,
-        consent_commit: row.get::<_, i64>(16)? != 0,
-        coding_paused: row.get::<_, i64>(17)? != 0,
-        generation_status: row.get(18)?,
-        recovery_status: row.get(19)?,
-    }))
+    Ok((
+        mode,
+        WalkRow {
+            id: row.get(0)?,
+            repository_id: row.get(1)?,
+            seed: row.get(2)?,
+            score: row.get(3)?,
+            distance: row.get(4)?,
+            position_x: row.get(5)?,
+            position_y: row.get(6)?,
+            position_z: row.get(7)?,
+            created_at: row.get(8)?,
+            updated_at: row.get(9)?,
+            pinned_ref: row.get(11)?,
+            expected_head: row.get(12)?,
+            workspace_revision: row.get(13)?,
+            consent_upload: row.get::<_, i64>(14)? != 0,
+            consent_apply: row.get::<_, i64>(15)? != 0,
+            consent_commit: row.get::<_, i64>(16)? != 0,
+            coding_paused: row.get::<_, i64>(17)? != 0,
+            generation_status: row.get(18)?,
+            recovery_status: row.get(19)?,
+        },
+    ))
 }
 
 /// Walk rows from before coding walks existed cannot be loaded; fail clearly instead.
@@ -80,13 +83,11 @@ impl Database {
         if self.schema_version()? >= SCHEMA_VERSION {
             return Ok(());
         }
-        let has_walks: bool = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='walks'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )? > 0;
+        let has_walks: bool = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='walks'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? > 0;
         if !has_walks {
             return Ok(());
         }
@@ -102,7 +103,10 @@ impl Database {
         const MIGRATIONS: [(i64, &str); 5] = [
             (1, include_str!("../../migrations/001_init.sql")),
             (2, include_str!("../../migrations/002_coding.sql")),
-            (3, include_str!("../../migrations/003_drop_text_walk_tables.sql")),
+            (
+                3,
+                include_str!("../../migrations/003_drop_text_walk_tables.sql"),
+            ),
             (4, include_str!("../../migrations/004_agent_board.sql")),
             (5, include_str!("../../migrations/005_proposal_card.sql")),
         ];
@@ -111,10 +115,10 @@ impl Database {
                 continue;
             }
             self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-            let result = self
-                .conn
-                .execute_batch(sql)
-                .and_then(|_| self.conn.execute_batch(&format!("PRAGMA user_version = {version};")));
+            let result = self.conn.execute_batch(sql).and_then(|_| {
+                self.conn
+                    .execute_batch(&format!("PRAGMA user_version = {version};"))
+            });
             match result {
                 Ok(()) => self.conn.execute_batch("COMMIT;")?,
                 Err(e) => {
@@ -133,7 +137,13 @@ impl Database {
              ON CONFLICT(path) DO UPDATE SET
                branch=excluded.branch,
                updated_at=excluded.updated_at",
-            params![repo.id, repo.path, repo.branch, repo.created_at, repo.updated_at],
+            params![
+                repo.id,
+                repo.path,
+                repo.branch,
+                repo.created_at,
+                repo.updated_at
+            ],
         )?;
         Ok(())
     }
@@ -559,7 +569,8 @@ mod tests {
         {
             // A pre-coding install: only 001, no user_version.
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(include_str!("../../migrations/001_init.sql")).unwrap();
+            conn.execute_batch(include_str!("../../migrations/001_init.sql"))
+                .unwrap();
             conn.execute(
                 "INSERT INTO repositories (id, path, branch, authorized_commits, created_at, updated_at)
                  VALUES ('r', '/tmp/r', 'main', 1, 't', 't')",
@@ -572,11 +583,18 @@ mod tests {
                 [],
             )
             .unwrap();
-            conn.execute("INSERT INTO settings (key, value) VALUES ('last_session_id', 'w')", []).unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('last_session_id', 'w')",
+                [],
+            )
+            .unwrap();
         }
         let db = Database::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(db.get_setting("last_session_id").unwrap().as_deref(), Some("w"));
+        assert_eq!(
+            db.get_setting("last_session_id").unwrap().as_deref(),
+            Some("w")
+        );
         assert!(dir.path().join("old.db.pre-coding.bak").exists());
         assert!(!table_exists(&db, "collections"));
 

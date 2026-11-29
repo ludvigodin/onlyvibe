@@ -9,7 +9,13 @@
     "preview": "vite preview",
     "tauri": "bash scripts/tauri.sh",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
-    "check": "tsc --noEmit && cargo check --manifest-path src-tauri/Cargo.toml"
+    "test:liquid": "npx tsx src/liquid/sim/math.test.ts && npx tsx src/liquid/sim/camera.test.ts && npx tsx src/liquid/input/pointer.test.ts && npx tsx src/liquid/sim/world.test.ts",
+    "lint": "npm run lint:js && npm run lint:rust",
+    "lint:js": "biome check .",
+    "lint:rust": "cargo clippy --manifest-path src-tauri/Cargo.toml -- -D clippy::all -A clippy::too_many_arguments -A clippy::while_let_loop -A clippy::blocks_in_conditions",
+    "format": "biome format --write . && cargo fmt --manifest-path src-tauri/Cargo.toml",
+    "format:check": "biome format . && cargo fmt --manifest-path src-tauri/Cargo.toml -- --check",
+    "check": "tsc --noEmit && biome check . && cargo fmt --manifest-path src-tauri/Cargo.toml -- --check && npm run lint:rust"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
@@ -19,6 +25,7 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.9",
     "@tauri-apps/cli": "^2",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",

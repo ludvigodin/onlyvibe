@@ -81,10 +81,7 @@ pub fn titles_too_similar(a: &str, b: &str) -> bool {
     }
     // Many shared significant words relative to the shorter title.
     let shorter = sa.len().min(sb.len());
-    if shorter >= 3 && inter * 10 >= shorter * 8 {
-        return true;
-    }
-    false
+    shorter >= 3 && inter * 10 >= shorter * 8
 }
 
 /// True if `title` is too similar to any entry in `against`.
@@ -147,13 +144,19 @@ mod tests {
     #[test]
     fn normalize_strips_punct_and_case() {
         assert_eq!(normalize_title("  Add Login-Button! "), "add login button");
-        assert_eq!(normalize_title("Near “Foo”: refine a.rs"), "near foo refine a rs");
+        assert_eq!(
+            normalize_title("Near “Foo”: refine a.rs"),
+            "near foo refine a rs"
+        );
     }
 
     #[test]
     fn exact_normalized_match() {
         assert!(titles_too_similar("Add login button", "add Login Button!"));
-        assert!(!titles_too_similar("Add login button", "Rewrite auth middleware"));
+        assert!(!titles_too_similar(
+            "Add login button",
+            "Rewrite auth middleware"
+        ));
     }
 
     #[test]
@@ -191,10 +194,7 @@ mod tests {
 
     #[test]
     fn is_near_duplicate_scans_list() {
-        let existing = vec![
-            "Add login button".into(),
-            "Improve README".into(),
-        ];
+        let existing = vec!["Add login button".into(), "Improve README".into()];
         assert!(is_near_duplicate("add Login Button!", &existing));
         assert!(!is_near_duplicate("Wire OpenAI retries", &existing));
     }
@@ -205,10 +205,7 @@ mod tests {
             title_from_memory_line("Tighten a.rs — Add a doc comment"),
             "Tighten a.rs"
         );
-        assert_eq!(
-            title_from_memory_line("Improve nav (stale)"),
-            "Improve nav"
-        );
+        assert_eq!(title_from_memory_line("Improve nav (stale)"), "Improve nav");
         assert_eq!(
             title_from_memory_line("Broken verify (failed)"),
             "Broken verify"

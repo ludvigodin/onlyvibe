@@ -158,8 +158,15 @@ fn plan_with_retry(
     match normalize_plan(draft) {
         Ok(plan) => Ok((msg, plan)),
         Err(first_err) => {
-            let (msg2, retry) =
-                call_planner(state, key, walk_id, seed, task, effort, Some(&first_err.to_string()))?;
+            let (msg2, retry) = call_planner(
+                state,
+                key,
+                walk_id,
+                seed,
+                task,
+                effort,
+                Some(&first_err.to_string()),
+            )?;
             let plan = normalize_plan(retry).map_err(|e| {
                 AppError::msg(format!(
                     "planner returned invalid paths after retry: {e} (first: {first_err})"
@@ -291,19 +298,11 @@ fn fixture_council(
     title: &str,
 ) -> AppResult<AgreedPlan> {
     let db = state.db.lock();
-    db.board_post(
-        walk_id,
-        "planner",
-        "plan",
-        &format!("Draft plan: {title}"),
-    )?;
+    db.board_post(walk_id, "planner", "plan", &format!("Draft plan: {title}"))?;
     db.board_post(walk_id, "critic", "plan", "Accepted plan")?;
     let plan = AgreedPlan {
         goal: title.to_string(),
-        steps: vec![
-            "Annotate src/a.rs".into(),
-            "Annotate src/b.ts".into(),
-        ],
+        steps: vec!["Annotate src/a.rs".into(), "Annotate src/b.ts".into()],
         paths: vec!["src/a.rs".into(), "src/b.ts".into()],
         verify: vec![vec!["true".into()]],
         commit: true,
@@ -355,10 +354,7 @@ fn finalize_plan(
         walk_id,
         agent,
         "plan",
-        &format!(
-            "Agreed plan: {} (commit={})",
-            plan.goal, plan.commit
-        ),
+        &format!("Agreed plan: {} (commit={})", plan.goal, plan.commit),
     )?;
     Ok(plan)
 }

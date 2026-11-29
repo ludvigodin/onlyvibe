@@ -132,9 +132,13 @@ impl AppState {
         }
         let legacy = {
             let db = self.db.lock();
-            db.get_setting(Database::SETTING_OPENAI_API_KEY).ok().flatten()
+            db.get_setting(Database::SETTING_OPENAI_API_KEY)
+                .ok()
+                .flatten()
         };
-        let legacy = legacy.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+        let legacy = legacy
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
         if let Some(key) = legacy {
             let stored = self.keychain_write(&key);
             *self.openai_key.lock() = Some(key.clone());

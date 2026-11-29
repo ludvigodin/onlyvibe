@@ -104,12 +104,7 @@ pub(crate) fn note_adjacent_success(
     let path_label = if paths.is_empty() {
         "(no paths)".to_string()
     } else {
-        paths
-            .iter()
-            .take(8)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ")
+        paths.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
     };
     let value = bound_chars(
         &format!("{title}\npaths: {path_label}"),
@@ -119,7 +114,6 @@ pub(crate) fn note_adjacent_success(
     let _ = db.board_clear_fact(walk_id, FOLLOW_UP_FACT);
     Ok(())
 }
-
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -315,10 +309,7 @@ pub fn enqueue_proposal(
 
 /// Claim the next queued idea (if under the concurrency cap) and run council → commit.
 /// Returns `None` when the queue is empty or all slots are busy.
-pub fn process_one_queued(
-    state: &AppState,
-    session_id: &str,
-) -> AppResult<Option<ApplyResult>> {
+pub fn process_one_queued(state: &AppState, session_id: &str) -> AppResult<Option<ApplyResult>> {
     let (walk, repo) = load_walk_and_repo(state, session_id)?;
     let task = {
         let db = state.db.lock();

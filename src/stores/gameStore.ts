@@ -1,30 +1,30 @@
 import { create } from "zustand";
 import {
   applyProposal as applyProposalApi,
-  discardFailedEdits as discardFailedEditsApi,
-  retryFailedProposal as retryFailedProposalApi,
+  type BoardMessage,
   bootstrapCodingRepository,
+  type CodingPathProbe,
   createWalk,
+  discardFailedEdits as discardFailedEditsApi,
   generateChunk,
   getBoardFeed,
-  loadWalk,
-  openCodingRepository,
   getOpenCodePreflight,
-  probeCodingPath,
-  resumeLastSession,
-  type BoardMessage,
+  loadWalk,
   type OpenCodePreflight,
+  openCodingRepository,
+  probeCodingPath,
   repinCodingHead as repinCodingHeadApi,
+  resumeLastSession,
+  retryFailedProposal as retryFailedProposalApi,
   retryGeneration as retryGenerationApi,
   saveWalk,
   setCodingPaused as setCodingPausedApi,
-  type CodingPathProbe,
 } from "../services/tauri";
 import {
-  DEFAULT_CONSTANTS,
-  normalizeObject,
   type CreateWalkOptions,
+  DEFAULT_CONSTANTS,
   type GameConstants,
+  normalizeObject,
   type OpenRepositoryResult,
   type Position,
   type WorldObject,
@@ -186,7 +186,12 @@ export const useGameStore = create<GameStore>((set, get) => ({
     set({ busy: true, error: null });
     try {
       const repository = await openCodingRepository(path);
-      set({ repository, branch: repository.branch, repoPath: repository.path, busy: false });
+      set({
+        repository,
+        branch: repository.branch,
+        repoPath: repository.path,
+        busy: false,
+      });
       return repository;
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -501,7 +506,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
 
   returnToStart: () => {
     if (get().mutating) {
-      set({ error: "Wait for the current apply/commit to finish before leaving" });
+      set({
+        error: "Wait for the current apply/commit to finish before leaving",
+      });
       return;
     }
     void get().persistProgress();

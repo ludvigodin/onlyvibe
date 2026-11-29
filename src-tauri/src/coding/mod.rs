@@ -10,13 +10,13 @@ pub mod context;
 pub mod council;
 pub mod recovery;
 
+/// Compat: agent modules were previously top-level under `coding`.
+#[allow(unused_imports)] // re-exported for stable call sites / tests
+pub use agents::{diversity, implement, llm, recommender, verify};
 /// Compat: collect/apply entrypoints live under the Council Layer.
 pub use council::apply;
 /// Compat: commit acceptance lives under the Council Layer.
 pub use council::commit;
-/// Compat: agent modules were previously top-level under `coding`.
-#[allow(unused_imports)] // re-exported for stable call sites / tests
-pub use agents::{diversity, implement, llm, recommender, verify};
 
 #[cfg(test)]
 mod tests;
@@ -277,13 +277,7 @@ pub fn generate_if_needed(
         }
         // Drop ready ideas that drifted into deep fog so the ring can refill endlessly.
         let now = now_rfc3339();
-        let _ = db.cull_far_ready_proposals(
-            walk_id,
-            x,
-            z,
-            world::GENERATION_RADIUS + 4.0,
-            &now,
-        )?;
+        let _ = db.cull_far_ready_proposals(walk_id, x, z, world::GENERATION_RADIUS + 4.0, &now)?;
         let ready = db.ready_proposal_count(walk_id, walk.workspace_revision)?;
         if ready >= TARGET_READY_PROPOSALS {
             return Ok(GenerationOutcome::Skipped("enough ready"));

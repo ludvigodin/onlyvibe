@@ -2,10 +2,10 @@
 
 use super::council::apply::apply_proposal;
 use super::*;
-use serde_json;
 use crate::persistence::WalkRow;
 use crate::repository;
 use crate::world;
+use serde_json;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -97,7 +97,12 @@ impl Fixture {
     }
 
     fn walk(&self) -> WalkRow {
-        self.state.db.lock().get_walk(&self.walk_id).unwrap().unwrap()
+        self.state
+            .db
+            .lock()
+            .get_walk(&self.walk_id)
+            .unwrap()
+            .unwrap()
     }
 
     fn generate(&self) -> GenerationOutcome {
@@ -204,13 +209,8 @@ fn collect_runs_council_implements_verifies_commits_and_awards() {
         .board_get_fact(&f.walk_id, apply::ADJACENT_HINT_FACT)
         .unwrap();
     assert!(
-        hint.as_ref().is_some_and(|h| {
-            first
-                .title
-                .as_ref()
-                .map(|t| h.contains(t))
-                .unwrap_or(false)
-        }),
+        hint.as_ref()
+            .is_some_and(|h| { first.title.as_ref().map(|t| h.contains(t)).unwrap_or(false) }),
         "success should leave adjacent_hint for recommender: {hint:?}"
     );
     drop(db);
@@ -359,13 +359,7 @@ fn failed_collect_discard_retry_and_recollect() {
         .lock()
         .board_active_lock_paths(&f.walk_id)
         .unwrap();
-    assert!(check_workspace(
-        f.repo().to_str().unwrap(),
-        &walk,
-        &ledger,
-        &locks
-    )
-    .is_err());
+    assert!(check_workspace(f.repo().to_str().unwrap(), &walk, &ledger, &locks).is_err());
 
     let discard = discard_failed_edits(&f.state, &f.walk_id, &obj).unwrap();
     assert!(discard.success, "{}", discard.message);
@@ -431,26 +425,27 @@ fn verify_fail_records_board_fact_and_follow_up() {
             &verified.summary,
         )
         .unwrap();
-        apply::note_verify_follow_up(&db, &f.walk_id, &proposal.title, &verified.summary)
-            .unwrap();
+        apply::note_verify_follow_up(&db, &f.walk_id, &proposal.title, &verified.summary).unwrap();
         let fail_fact = db
             .board_get_fact(&f.walk_id, &format!("verify_fail:{}", proposal.id))
             .unwrap();
         assert!(
-            fail_fact.as_ref().is_some_and(|v| v.contains("Verify failed")),
+            fail_fact
+                .as_ref()
+                .is_some_and(|v| v.contains("Verify failed")),
             "expected verify_fail fact, got {fail_fact:?}"
         );
         let follow = db
             .board_get_fact(&f.walk_id, apply::FOLLOW_UP_FACT)
             .unwrap();
         assert!(
-            follow
-                .as_ref()
-                .is_some_and(|v| v.contains(&proposal.title)),
+            follow.as_ref().is_some_and(|v| v.contains(&proposal.title)),
             "expected follow_up fact, got {follow:?}"
         );
         let feed = db.board_feed(&f.walk_id, 40).unwrap();
-        assert!(feed.iter().any(|m| m.agent == "verifier" && m.text.contains("Verify failed")));
+        assert!(feed
+            .iter()
+            .any(|m| m.agent == "verifier" && m.text.contains("Verify failed")));
         assert!(feed
             .iter()
             .any(|m| m.channel == "recommend" && m.text.contains("Follow-up")));

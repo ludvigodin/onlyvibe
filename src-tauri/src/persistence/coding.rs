@@ -398,8 +398,8 @@ impl Database {
         let Some(updated) = updated else {
             return Ok(None);
         };
-        let now_dt = chrono::DateTime::parse_from_rfc3339(now)
-            .map_err(|e| AppError::msg(e.to_string()))?;
+        let now_dt =
+            chrono::DateTime::parse_from_rfc3339(now).map_err(|e| AppError::msg(e.to_string()))?;
         let then = chrono::DateTime::parse_from_rfc3339(&updated)
             .map_err(|e| AppError::msg(e.to_string()))?;
         Ok(Some((now_dt - then).num_seconds()))
@@ -456,8 +456,7 @@ impl Database {
 
     /// Aggregate line delta from application journal rows (when bytes are stored).
     pub fn proposal_line_delta(&self, proposal_id: &str) -> AppResult<(i64, i64)> {
-        let sql =
-            "SELECT before_bytes, after_bytes FROM code_applications WHERE proposal_id=?1";
+        let sql = "SELECT before_bytes, after_bytes FROM code_applications WHERE proposal_id=?1";
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![proposal_id], |r| {
             Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -478,7 +477,10 @@ impl Database {
     }
 
     /// Preview metadata for recommendations still visible in the world.
-    pub fn proposal_meta_for_walk(&self, walk_id: &str) -> AppResult<HashMap<String, ProposalMeta>> {
+    pub fn proposal_meta_for_walk(
+        &self,
+        walk_id: &str,
+    ) -> AppResult<HashMap<String, ProposalMeta>> {
         let mut stmt = self.conn.prepare(
             "SELECT object_id, id, summary, why, likely_paths_json, effort, status FROM code_proposals
              WHERE walk_id=?1 AND status IN ('ready','queued','discussing','implementing','failed')",
@@ -856,11 +858,7 @@ impl Database {
 
     /// Failed verify / apply notes from board facts (`fail:` / `verify_fail:` + walk-level
     /// `follow_up`), newest first. Bounded for recommender walk memory.
-    pub fn walk_memory_fail_notes(
-        &self,
-        walk_id: &str,
-        limit: usize,
-    ) -> AppResult<Vec<String>> {
+    pub fn walk_memory_fail_notes(&self, walk_id: &str, limit: usize) -> AppResult<Vec<String>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -1106,7 +1104,9 @@ impl Database {
             v
         };
         if apps.is_empty() {
-            return Err(AppError::ActionFailed("no applied changes to commit".into()));
+            return Err(AppError::ActionFailed(
+                "no applied changes to commit".into(),
+            ));
         }
         let mut final_hashes: BTreeMap<String, String> = BTreeMap::new();
         for app in &apps {
@@ -1309,8 +1309,8 @@ impl Database {
                 },
             )
             .optional()?;
-        let now_dt = chrono::DateTime::parse_from_rfc3339(now)
-            .map_err(|e| AppError::msg(e.to_string()))?;
+        let now_dt =
+            chrono::DateTime::parse_from_rfc3339(now).map_err(|e| AppError::msg(e.to_string()))?;
         let id = match existing {
             None => {
                 let id = uuid::Uuid::new_v4().to_string();
@@ -1420,7 +1420,10 @@ mod proposal_preview_path_tests {
     #[test]
     fn format_path_labels() {
         assert_eq!(format_proposal_path_label(&[]), "");
-        assert_eq!(format_proposal_path_label(&["src/main.rs".into()]), "src/main.rs");
+        assert_eq!(
+            format_proposal_path_label(&["src/main.rs".into()]),
+            "src/main.rs"
+        );
         assert_eq!(
             format_proposal_path_label(&["a.rs".into(), "b.rs".into()]),
             "a.rs, b.rs"
@@ -1441,8 +1444,13 @@ mod proposal_preview_path_tests {
             "paths": ["src/api.rs", "src/main.rs"],
             "verify": [],
         });
-        db.board_set_fact("walk1", &format!("plan:{proposal_id}"), &plan.to_string(), "test")
-            .unwrap();
+        db.board_set_fact(
+            "walk1",
+            &format!("plan:{proposal_id}"),
+            &plan.to_string(),
+            "test",
+        )
+        .unwrap();
         let label = db.resolve_proposal_path("walk1", proposal_id).unwrap();
         assert_eq!(label, "src/api.rs, src/main.rs");
     }
@@ -1502,12 +1510,19 @@ mod proposal_preview_path_tests {
         assert!(applied[0].starts_with("Applied nav"));
 
         let skipped = db.walk_memory_skipped_or_failed("walk1", 8).unwrap();
-        assert!(skipped.iter().any(|t| t.contains("Fog culled") && t.contains("stale")));
-        assert!(skipped.iter().any(|t| t.contains("Broken verify") && t.contains("failed")));
+        assert!(skipped
+            .iter()
+            .any(|t| t.contains("Fog culled") && t.contains("stale")));
+        assert!(skipped
+            .iter()
+            .any(|t| t.contains("Broken verify") && t.contains("failed")));
 
         let notes = db.walk_memory_fail_notes("walk1", 6).unwrap();
         assert_eq!(notes, vec!["Broken verify: cargo test failed".to_string()]);
 
-        assert!(db.walk_memory_recent_applied("walk1", 0).unwrap().is_empty());
+        assert!(db
+            .walk_memory_recent_applied("walk1", 0)
+            .unwrap()
+            .is_empty());
     }
 }

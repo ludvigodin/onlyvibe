@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { getBoardFeed, type BoardMessage } from "../../services/tauri";
-import type { CodeProposalObject } from "../../types/game";
+import { type BoardMessage, getBoardFeed } from "../../services/tauri";
 import { useGameStore } from "../../stores/gameStore";
-import type { WorldObject } from "../../types/game";
+import type { CodeProposalObject, WorldObject } from "../../types/game";
 
 function useBoardFeed(limit: number) {
   const sessionId = useGameStore((s) => s.sessionId);
-  const refreshEpoch = useGameStore((s) => s.refreshEpoch);
-  const feedPollEpoch = useGameStore((s) => s.feedPollEpoch);
+  const _refreshEpoch = useGameStore((s) => s.refreshEpoch);
+  const _feedPollEpoch = useGameStore((s) => s.feedPollEpoch);
   const mutating = useGameStore((s) => s.mutating);
   const [msgs, setMsgs] = useState<BoardMessage[]>([]);
 
@@ -26,7 +25,7 @@ function useBoardFeed(limit: number) {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [sessionId, refreshEpoch, feedPollEpoch, mutating, limit]);
+  }, [sessionId, mutating, limit]);
 
   return msgs;
 }
@@ -59,7 +58,7 @@ function DebugLogPanel({ onClose }: { onClose: () => void }) {
     const el = listRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [msgs.length]);
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -83,16 +82,21 @@ function DebugLogPanel({ onClose }: { onClose: () => void }) {
       </div>
       <div className="hud-debug-state">
         {generationStatus && <span>gen: {generationStatus}</span>}
-        {recoveryStatus && <span className="warn">recovery: {recoveryStatus}</span>}
+        {recoveryStatus && (
+          <span className="warn">recovery: {recoveryStatus}</span>
+        )}
         {lastAppliedTitle && <span>last: {lastAppliedTitle}</span>}
         {error && <span className="warn">error: {error}</span>}
-        {!generationStatus && !recoveryStatus && !lastAppliedTitle && !error && (
-          <span>No walk status flags</span>
-        )}
+        {!generationStatus &&
+          !recoveryStatus &&
+          !lastAppliedTitle &&
+          !error && <span>No walk status flags</span>}
       </div>
       <div className="hud-debug-list" ref={listRef}>
         {msgs.length === 0 ? (
-          <div className="hud-debug-empty">No board messages yet — collect an idea to run the council.</div>
+          <div className="hud-debug-empty">
+            No board messages yet — collect an idea to run the council.
+          </div>
         ) : (
           msgs.map((m) => (
             <div key={m.id} className="hud-debug-line">
@@ -124,7 +128,7 @@ function FailedCollectPanel({
   mutating: boolean;
 }) {
   return (
-    <div className="hud-recover" role="region" aria-label="Failed collect recovery">
+    <section className="hud-recover" aria-label="Failed collect recovery">
       <div className="hud-recover-title">Collect failed: {proposal.text}</div>
       {(proposal.effort || proposal.path) && (
         <p className="hud-recover-reason">
@@ -135,8 +139,8 @@ function FailedCollectPanel({
         <p className="hud-recover-reason">{proposal.failReason}</p>
       )}
       <p className="hud-recover-hint">
-        Agents may have left edits in the repo. Discard restores only the locked plan paths,
-        then retry lets you walk in again.
+        Agents may have left edits in the repo. Discard restores only the locked
+        plan paths, then retry lets you walk in again.
       </p>
       <div className="hud-recover-actions">
         <button type="button" disabled={mutating} onClick={onDiscard}>
@@ -146,7 +150,7 @@ function FailedCollectPanel({
           Retry collect
         </button>
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -165,7 +169,10 @@ function formatGenerationStatus(status: string): string {
     if (isHeadMovedMessage(detail)) {
       return "HEAD moved outside OnlyVibe. Continue on current commit if clean, or leave.";
     }
-    if (detail.includes("Unsafe Git state") || detail.includes("unexpected change")) {
+    if (
+      detail.includes("Unsafe Git state") ||
+      detail.includes("unexpected change")
+    ) {
       return `Git blocked: ${detail}. Commit or restore, then Retry.`;
     }
     if (detail.includes("no approved source files")) {
@@ -206,7 +213,7 @@ function ActiveAgentsStrip({ items }: { items: CodeProposalObject[] }) {
   const running = items.filter((o) => o.status !== "queued").length;
   const waiting = items.filter((o) => o.status === "queued").length;
   return (
-    <div className="hud-agents" aria-label="Agents currently working">
+    <section className="hud-agents" aria-label="Agents currently working">
       <div className="hud-agents-title">
         Agents {running}/2
         {waiting > 0 ? ` · ${waiting} queued` : ""}
@@ -217,7 +224,7 @@ function ActiveAgentsStrip({ items }: { items: CodeProposalObject[] }) {
           <span className="hud-agents-name">{o.text}</span>
         </div>
       ))}
-    </div>
+    </section>
   );
 }
 
@@ -277,7 +284,10 @@ export function HUD() {
     generationStatus != null &&
     generationStatus !== "paused" &&
     generationStatus !== "ready";
-  const flowPct = Math.min(100, (walkSpeed / Math.max(0.1, maxWalkSpeed)) * 100);
+  const flowPct = Math.min(
+    100,
+    (walkSpeed / Math.max(0.1, maxWalkSpeed)) * 100,
+  );
 
   useEffect(() => {
     if (!lastCommitHash) return;
@@ -298,7 +308,7 @@ export function HUD() {
           <div className="hud-repo-chip" title={repoLabel}>
             {repoLabel}
           </div>
-          <div className="hud-metrics" aria-label="Walk metrics">
+          <section className="hud-metrics" aria-label="Walk metrics">
             <span>
               <em>Score</em> {score}
             </span>
@@ -308,7 +318,7 @@ export function HUD() {
             <span>
               <em>Pending</em> {pendingCount}
             </span>
-          </div>
+          </section>
         </div>
       </div>
 
@@ -368,7 +378,10 @@ export function HUD() {
           />
         )}
         <ActiveAgentsStrip items={busyAgents} />
-        {(generationStatus || recoveryStatus || lastAppliedTitle || mutating) && (
+        {(generationStatus ||
+          recoveryStatus ||
+          lastAppliedTitle ||
+          mutating) && (
           <div className="hud-status">
             {mutating && <span>{mutatingStatusLabel(objects)}</span>}
             {generationStatus && (
@@ -384,12 +397,16 @@ export function HUD() {
                 {formatGenerationStatus(generationStatus)}
               </span>
             )}
-            {recoveryStatus && <span className="warn">Recovery: {recoveryStatus}</span>}
+            {recoveryStatus && (
+              <span className="warn">Recovery: {recoveryStatus}</span>
+            )}
             {lastAppliedTitle && <span>Last: {lastAppliedTitle}</span>}
           </div>
         )}
         {lastCommitHash && (
-          <div className="hud-success">Committed {lastCommitHash.slice(0, 8)}</div>
+          <div className="hud-success">
+            Committed {lastCommitHash.slice(0, 8)}
+          </div>
         )}
         {error && (
           <div className="hud-error" role="alert">
@@ -413,17 +430,21 @@ export function HUD() {
       {hintVisible && (
         <div className="hud-corner hud-bottom-center">
           <div className="hud-hint">
-            WASD / left stick · move into a fix to apply · scroll to zoom
+            WASD / drag to travel · absorb a fix to apply · scroll to zoom ·
+            Space pause
           </div>
         </div>
       )}
 
       <div className="hud-corner hud-bottom-right">
-        <div className="hud-flow" aria-label="Flow meter">
+        <section className="hud-flow" aria-label="Flow meter">
           <div className="hud-flow-meter" aria-hidden>
-            <div className="hud-flow-meter-fill" style={{ width: `${flowPct}%` }} />
+            <div
+              className="hud-flow-meter-fill"
+              style={{ width: `${flowPct}%` }}
+            />
           </div>
-        </div>
+        </section>
       </div>
     </div>
   );

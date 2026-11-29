@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import type { ProposalPreview } from "../types/game";
 import {
   getCachedProposalPreview,
   loadProposalPreview,
 } from "../services/proposalPreviewCache";
+import type { ProposalPreview } from "../types/game";
 
 export function useProposalPreview(
   sessionId: string | null,

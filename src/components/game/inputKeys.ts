@@ -107,7 +107,7 @@ function activePad(): Gamepad | null {
   const pads = navigator.getGamepads();
   for (let i = 0; i < pads.length; i++) {
     const p = pads[i];
-    if (p && p.connected) return p;
+    if (p?.connected) return p;
   }
   return null;
 }

@@ -1,15 +1,15 @@
-import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
+import { isTauri, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   ApplyProposalResult,
-  DiscardFailedResult,
-  RetryFailedResult,
   CreateWalkOptions,
+  DiscardFailedResult,
   GitStatus,
   NearbyWorld,
   OpenRepositoryResult,
   Position,
   ProposalPreview,
+  RetryFailedResult,
   WalkState,
 } from "../types/game";
 
@@ -21,7 +21,10 @@ function ensureTauri(): void {
   }
 }
 
-async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function invoke<T>(
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
   ensureTauri();
   try {
     return await tauriInvoke<T>(cmd, args);
@@ -239,4 +242,3 @@ export async function retryGeneration(sessionId: string): Promise<void> {
 export async function repinCodingHead(sessionId: string): Promise<WalkState> {
   return invoke<WalkState>("repin_coding_head", { sessionId });
 }
-
