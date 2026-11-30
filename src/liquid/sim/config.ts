@@ -17,8 +17,6 @@ export type MotionConfig = {
   attractionAccel: number;
   absorptionDurationMin: number;
   absorptionDurationMax: number;
-  /** Seconds after absorb latch before apply fires (cancel window). */
-  absorbCancelWindow: number;
   backgroundDepths: [number, number, number];
   fixedDt: number;
   maxCatchUpSteps: number;
@@ -41,7 +39,6 @@ export const DEFAULT_MOTION: MotionConfig = {
   attractionAccel: 100 / WORLD_PX,
   absorptionDurationMin: 0.8,
   absorptionDurationMax: 1.4,
-  absorbCancelWindow: 0.35,
   backgroundDepths: [0.35, 0.65, 0.9],
   fixedDt: 1 / 60,
   maxCatchUpSteps: 5,
@@ -54,3 +51,5 @@ export const DEFAULT_MOTION: MotionConfig = {
 };
 
 export const CONTACT_GAP = 0.15;
+/** Minimum overlap with a proposal's anchored shape before it starts to be swallowed. */
+export const SWALLOW_OVERLAP = 0.5;

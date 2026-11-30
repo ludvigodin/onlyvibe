@@ -29,7 +29,7 @@ use crate::world;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-/// Proposals kept ready in the fog ring (replenished as you flow / eat).
+/// Ready proposals to keep within reach of the player.
 pub const TARGET_READY_PROPOSALS: i64 = 10;
 const GENERATION_MAX_ATTEMPTS: i64 = 3;
 const GENERATION_COOLDOWN_SECS: i64 = 30;
@@ -150,7 +150,8 @@ pub fn reconcile_walk(state: &AppState, walk_id: &str) -> AppResult<Option<Strin
 /// walk and blocks further mutation if the state is ambiguous.
 pub fn reconcile_on_resume(state: &AppState, walk_id: &str) -> AppResult<()> {
     let (_walk, repo) = load_walk_and_repo(state, walk_id)?;
-    state.with_repo_lock(&repo.path, || reconcile_walk(state, walk_id).map(|_| ()))
+    state.try_with_repo_lock(&repo.path, || reconcile_walk(state, walk_id))?;
+    Ok(())
 }
 
 /// Soft-continue when HEAD moved outside OnlyVibe and the working tree is clean on the pinned
@@ -278,7 +279,13 @@ pub fn generate_if_needed(
         // Drop ready ideas that drifted into deep fog so the ring can refill endlessly.
         let now = now_rfc3339();
         let _ = db.cull_far_ready_proposals(walk_id, x, z, world::GENERATION_RADIUS + 4.0, &now)?;
-        let ready = db.ready_proposal_count(walk_id, walk.workspace_revision)?;
+        let ready = db.ready_proposal_count_near(
+            walk_id,
+            walk.workspace_revision,
+            x,
+            z,
+            world::PROPOSAL_REFILL_RADIUS,
+        )?;
         if ready >= TARGET_READY_PROPOSALS {
             return Ok(GenerationOutcome::Skipped("enough ready"));
         }
@@ -312,7 +319,7 @@ pub fn generate_with(
     let (ready, unfinished) = {
         let db = state.db.lock();
         (
-            db.ready_proposal_count(walk_id, revision)?,
+            db.ready_proposal_count_near(walk_id, revision, x, z, world::PROPOSAL_REFILL_RADIUS)?,
             db.unfinished_applications(walk_id)?.len(),
         )
     };

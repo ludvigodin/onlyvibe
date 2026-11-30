@@ -331,6 +331,7 @@ impl Database {
         x: f64,
         z: f64,
         radius: f64,
+        include_queued: bool,
     ) -> AppResult<Vec<ObjectRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, walk_id, chunk_id, object_type, text, points, position_x, position_y, position_z, related_to, icon, command, status, collected
@@ -359,7 +360,11 @@ impl Database {
             let obj = row?;
             let dx = obj.position_x - x;
             let dz = obj.position_z - z;
-            if (dx * dx + dz * dz).sqrt() <= radius {
+            let queued = matches!(
+                obj.status.as_deref(),
+                Some("queued" | "discussing" | "implementing")
+            );
+            if dx.hypot(dz) <= radius || (include_queued && queued) {
                 out.push(obj);
             }
         }

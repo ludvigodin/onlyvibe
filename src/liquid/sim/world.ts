@@ -2,7 +2,12 @@ import { proposalStatusVisual } from "../../components/game/proposalStatusVisual
 import type { CodeProposalObject } from "../../types/game";
 import { layoutProposal } from "../text/layout";
 import { type Camera, createCamera, type Vec2 } from "./camera";
-import { CONTACT_GAP, DEFAULT_MOTION, type MotionConfig } from "./config";
+import {
+  CONTACT_GAP,
+  DEFAULT_MOTION,
+  type MotionConfig,
+  SWALLOW_OVERLAP,
+} from "./config";
 import { clamp, expBlend, hexToRgba, phaseFromId, smoothstep } from "./math";
 import type { LiquidBlob, LiquidEvent } from "./types";
 
@@ -13,25 +18,35 @@ const PLAYER_BASE_MASS = Math.PI * 1.1 * 1.1;
 const ATTRACTION_RANGE = 2.2;
 const ATTRACTION_DRIFT = 0.38;
 
-function surfaceRadius(blob: LiquidBlob, x: number, y: number): number {
+function surfaceRadius(
+  blob: LiquidBlob,
+  x: number,
+  y: number,
+  axes = blob.axes,
+): number {
   const { x: cos, y: sin } = blob.orient;
-  const u = ((x * cos + y * sin) / blob.axes.x) ** 2;
-  const v = ((y * cos - x * sin) / blob.axes.y) ** 2;
-  // Match the rounded proposal silhouette in the shader.
+  const u = ((x * cos + y * sin) / axes.x) ** 2;
+  const v = ((y * cos - x * sin) / axes.y) ** 2;
+  // Use the base rounded contour shared by the proposal materials.
   const distance =
-    blob.kind === "proposal" ? 0.3 * (u + v) + 0.7 * Math.hypot(u, v) : u + v;
+    blob.kind === "proposal" ? 0.55 * (u + v) + 0.45 * Math.hypot(u, v) : u + v;
   return 1 / Math.sqrt(distance);
 }
 
-function surfaceGap(a: LiquidBlob, b: LiquidBlob): number {
-  const dx = b.position.x - a.position.x;
-  const dy = b.position.y - a.position.y;
+function surfaceGap(
+  a: LiquidBlob,
+  b: LiquidBlob,
+  position = b.position,
+  axes = b.axes,
+): number {
+  const dx = position.x - a.position.x;
+  const dy = position.y - a.position.y;
   const distance = Math.hypot(dx, dy);
-  if (distance < 1e-8) return -Math.min(a.axes.x, b.axes.x);
+  if (distance < 1e-8) return -Math.min(a.axes.x, axes.x);
   return (
     distance -
     surfaceRadius(a, dx / distance, dy / distance) -
-    surfaceRadius(b, dx / distance, dy / distance)
+    surfaceRadius(b, dx / distance, dy / distance, axes)
   );
 }
 
@@ -148,7 +163,7 @@ export class LiquidWorldSim {
   cancelAbsorption() {
     if (!this.absorbingId) return;
     const ent = this.entities.find((e) => e.id === this.absorbingId);
-    if (ent?.phase.kind !== "absorbing" || !ent.phase.cancelable) return;
+    if (ent?.phase.kind !== "absorbing") return;
     this.player.mass -= ent.phase.initialMass - ent.mass;
     this.updatePlayerSize();
     ent.mass = ent.phase.initialMass;
@@ -160,17 +175,43 @@ export class LiquidWorldSim {
     this.absorbingId = null;
   }
 
+  swallowProposal(id: string) {
+    if (this.paused || this.absorbingId) return;
+    const proposal = this.entities.find((entity) => entity.id === id);
+    if (proposal?.phase.kind === "free" && proposal.status === "ready") {
+      this.beginAbsorb(proposal, false);
+    }
+  }
+
+  restoreUnqueuedProposal(id: string) {
+    if (this.applied.delete(id)) this.cancelledId = id;
+  }
+
   sync(ctx: SyncContext) {
     this.syncCtx = ctx;
     this.paused = ctx.paused;
     this.reducedMotion = ctx.reducedMotion;
+    if (
+      this.absorbingId &&
+      !ctx.proposals.some(
+        (p) =>
+          p.id === this.absorbingId && p.status === "ready" && !p.collected,
+      )
+    ) {
+      this.cancelAbsorption();
+    }
 
     const visibleStatuses = new Set(["ready", "failed", "stale"]);
     const keep = new Set<string>();
 
     for (const p of ctx.proposals) {
       if (p.status === "failed") this.applied.delete(p.id);
-      if (!visibleStatuses.has(p.status) || this.applied.has(p.id)) continue;
+      if (
+        p.collected ||
+        !visibleStatuses.has(p.status) ||
+        this.applied.has(p.id)
+      )
+        continue;
       const dx = p.position[0] - this.player.position.x;
       const dy = p.position[2] - this.player.position.y;
       if (Math.hypot(dx, dy) > ctx.visibilityRadius + 4) continue;
@@ -409,21 +450,21 @@ export class LiquidWorldSim {
   private stepAttraction(dt: number) {
     for (const entity of this.entities) {
       if (!entity.anchor || entity.phase.kind !== "free") continue;
-      const gap = surfaceGap(this.player, entity);
-      if (this.cancelledId === entity.id && gap > ATTRACTION_RANGE) {
+      const anchoredGap = surfaceGap(this.player, entity, entity.anchor);
+      if (this.cancelledId === entity.id && anchoredGap > CONTACT_GAP) {
         this.cancelledId = null;
       }
       const available =
         entity.status === "ready" &&
         !this.absorbingId &&
         this.cancelledId !== entity.id;
-      if (available && gap <= CONTACT_GAP) {
-        this.beginAbsorb(entity);
+      if (available && anchoredGap <= -SWALLOW_OVERLAP) {
+        this.beginAbsorb(entity, true);
         continue;
       }
       const attraction =
         available && !this.reducedMotion
-          ? 1 - smoothstep(0, ATTRACTION_RANGE, gap)
+          ? 1 - smoothstep(0, ATTRACTION_RANGE, anchoredGap)
           : 0;
       const dx = this.player.position.x - entity.anchor.x;
       const dy = this.player.position.y - entity.anchor.y;
@@ -437,7 +478,7 @@ export class LiquidWorldSim {
     }
   }
 
-  private beginAbsorb(entity: LiquidBlob) {
+  private beginAbsorb(entity: LiquidBlob, startedByContact: boolean) {
     if (!entity.objectId || this.applied.has(entity.objectId)) return;
     const duration =
       this.config.absorptionDurationMin +
@@ -449,7 +490,11 @@ export class LiquidWorldSim {
       duration,
       initialMass: entity.mass,
       initialAxes: { ...entity.baseAxes },
-      cancelable: true,
+      initialOffset: {
+        x: entity.position.x - this.player.position.x,
+        y: entity.position.y - this.player.position.y,
+      },
+      startedByContact,
     };
     this.absorbingId = entity.id;
     this.events.push({ type: "AbsorptionStarted", id: entity.id });
@@ -465,32 +510,42 @@ export class LiquidWorldSim {
 
     const phase = entity.phase;
     phase.elapsed += dt;
-    phase.cancelable = phase.elapsed < this.config.absorbCancelWindow;
     const progress = clamp(phase.elapsed / phase.duration, 0, 1);
-    const follow = expBlend(3 + 6 * progress, dt);
-    entity.position.x += (this.player.position.x - entity.position.x) * follow;
-    entity.position.y += (this.player.position.y - entity.position.y) * follow;
+    if (
+      phase.startedByContact &&
+      progress < 0.5 &&
+      surfaceGap(this.player, entity, entity.anchor, phase.initialAxes) >
+        CONTACT_GAP
+    ) {
+      this.cancelAbsorption();
+      return;
+    }
 
     const remaining = 1 - smoothstep(0, 1, progress);
+    entity.position.x =
+      this.player.position.x + phase.initialOffset.x * remaining;
+    entity.position.y =
+      this.player.position.y + phase.initialOffset.y * remaining;
     const mass = phase.initialMass * remaining;
     this.player.mass += entity.mass - mass;
     entity.mass = mass;
-    const scale = Math.sqrt(Math.max(0.01, remaining));
+    const scale = Math.sqrt(remaining);
     entity.baseAxes.x = phase.initialAxes.x * scale;
     entity.baseAxes.y = phase.initialAxes.y * scale;
     this.updatePlayerSize();
     this.updateBreathing(entity);
 
     if (progress < 1) return;
+    // Complete the visual swallow before notifying the code application workflow.
+    entity.phase = { kind: "consumed" };
+    this.absorbingId = null;
+    this.entities = this.entities.filter((blob) => blob.id !== entity.id);
     const objectId = entity.objectId;
     if (objectId && !this.applied.has(objectId)) {
       this.applied.add(objectId);
       this.events.push({ type: "ThoughtCollected", id: entity.id, objectId });
       this.hooks.onCollect(objectId);
     }
-    entity.phase = { kind: "consumed" };
-    this.absorbingId = null;
-    this.entities = this.entities.filter((blob) => blob.id !== entity.id);
   }
 
   drainEvents(): LiquidEvent[] {

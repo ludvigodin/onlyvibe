@@ -3,7 +3,7 @@ import { flowHub } from "../components/game/flowHub";
 import { bindFlowKeys, readFlowInput } from "../components/game/inputKeys";
 import { mapZoom } from "../components/game/mapZoom";
 import {
-  ZOOM_DEFAULT,
+  fitWalkZoom,
   ZOOM_MAX,
   ZOOM_MIN,
 } from "../components/game/wordCloudMath";
@@ -29,6 +29,7 @@ import { LabelsOverlay } from "./text/LabelsOverlay";
 export function LiquidWorld() {
   const rootRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const simRef = useRef<LiquidWorldSim | null>(null);
   const pointerRef = useRef<PointerTravelState>({
     wishScreen: { x: 0, y: 0 },
     active: false,
@@ -53,6 +54,7 @@ export function LiquidWorld() {
   const [styleId, setStyleIdState] = useState<StyleId>(() => getStyleId());
   const [simPaused, setSimPaused] = useState(false);
 
+  const codingPaused = useGameStore((s) => s.codingPaused);
   const tryApplyProposal = useGameStore((s) => s.tryApplyProposal);
   const persistProgress = useGameStore((s) => s.persistProgress);
   const refreshChunks = useGameStore((s) => s.refreshChunks);
@@ -86,8 +88,23 @@ export function LiquidWorld() {
   useEffect(() => {
     void refreshChunks();
     const id = window.setInterval(() => {
-      const status = useGameStore.getState().generationStatus;
+      const state = useGameStore.getState();
+      const status = state.generationStatus;
+      const [x, , z] = state.position;
+      const readyNearby = state.objects.filter(
+        (object) =>
+          object.type === "proposal" &&
+          object.status === "ready" &&
+          Math.hypot(object.position[0] - x, object.position[2] - z) <=
+            state.constants.generationRadius,
+      ).length;
+      const refill =
+        !state.mutating &&
+        !state.codingPaused &&
+        (status === "ready" || status == null) &&
+        readyNearby < state.constants.targetReadyProposals;
       if (
+        refill ||
         status === "generating" ||
         status === "needs_openai_key" ||
         status === "needs_opencode" ||
@@ -100,7 +117,6 @@ export function LiquidWorld() {
   }, [refreshChunks]);
 
   useEffect(() => {
-    mapZoom.value = ZOOM_DEFAULT;
     const canvas = canvasRef.current;
     const root = rootRef.current;
     if (!canvas || !root) return;
@@ -138,24 +154,38 @@ export function LiquidWorld() {
         onCollect: (objectId) => {
           if (triggered.current.has(objectId)) return;
           triggered.current.add(objectId);
-          void hooksRef.current.tryApplyProposal(objectId);
+          const { sessionId } = useGameStore.getState();
+          void hooksRef.current.tryApplyProposal(objectId).then((queued) => {
+            if (
+              !queued &&
+              useGameStore.getState().sessionId === sessionId &&
+              simRef.current === sim
+            ) {
+              triggered.current.delete(objectId);
+              sim.restoreUnqueuedProposal(objectId);
+            }
+          });
         },
         onWalkSpeed: (speed) => hooksRef.current.setWalkSpeed(speed),
       },
     );
-    sim.setZoom(mapZoom.value);
-
+    simRef.current = sim;
     flowHub.x = start[0];
     flowHub.y = 0;
     flowHub.z = start[2];
     flowHub.ready = true;
 
     const fieldScale = DEFAULT_MOTION.fieldInternalScale;
+    let manualZoom = false;
     const resize = () => {
       const r = root.getBoundingClientRect();
       const d = Math.min(window.devicePixelRatio || 1, 2);
       renderer.resize(r.width, r.height, Math.max(1, d * fieldScale));
       sim.resize(r.width, r.height);
+      if (!manualZoom) {
+        mapZoom.value = fitWalkZoom(r.width, r.height);
+        sim.setZoom(mapZoom.value);
+      }
     };
     resize();
 
@@ -173,6 +203,7 @@ export function LiquidWorld() {
 
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      manualZoom = true;
       const factor = e.deltaY > 0 ? 0.94 : 1.06;
       mapZoom.value = Math.min(
         ZOOM_MAX,
@@ -292,8 +323,9 @@ export function LiquidWorld() {
         blobs,
         sim.camera,
         style,
-        motionPreference.matches ? 0 : sim.time,
+        sim.time,
         DEFAULT_MOTION,
+        motionPreference.matches,
       );
 
       setLabelState({
@@ -318,6 +350,7 @@ export function LiquidWorld() {
       canvas.removeEventListener("wheel", onWheel);
       window.removeEventListener("keydown", onKey, true);
       unsubStore();
+      simRef.current = null;
       renderer.dispose();
     };
   }, []);
@@ -355,10 +388,17 @@ export function LiquidWorld() {
           items={nearby}
           selectedId={inspectId}
           onSelect={setInspectId}
+          canSwallow={
+            !simPaused &&
+            !codingPaused &&
+            !nearby.some((blob) => blob.phase.kind === "absorbing")
+          }
           onConfirm={(id) => {
-            const ent = nearby.find((e) => e.id === id);
-            if (ent?.objectId) {
-              void tryApplyProposal(ent.objectId);
+            if (
+              !simPausedRef.current &&
+              !useGameStore.getState().codingPaused
+            ) {
+              simRef.current?.swallowProposal(id);
             }
           }}
           open={nearbyOpen}

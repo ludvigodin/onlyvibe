@@ -15,6 +15,7 @@ type LiquidRenderer = {
     style: StylePreset,
     time: number,
     config: MotionConfig,
+    reducedMotion: boolean,
   ) => void;
   dispose: () => void;
 };
@@ -39,6 +40,9 @@ function createResources(gl: WebGL2RenderingContext) {
       opacity: gl.getUniformLocation(program, "uOpacity"),
       refraction: gl.getUniformLocation(program, "uRefraction"),
       depths: gl.getUniformLocation(program, "uDepths"),
+      pullIndex: gl.getUniformLocation(program, "uPullIndex"),
+      pull: gl.getUniformLocation(program, "uPull"),
+      mergeProgress: gl.getUniformLocation(program, "uMergeProgress"),
       posAxes: gl.getUniformLocation(program, "uBlobPosAxes[0]"),
       orient: gl.getUniformLocation(program, "uBlobOrient[0]"),
       color: gl.getUniformLocation(program, "uBlobColor[0]"),
@@ -88,7 +92,7 @@ export function createLiquidRenderer(
       }
       gl.viewport(0, 0, w, h);
     },
-    draw(blobs, camera, style, time, config) {
+    draw(blobs, camera, style, time, config, reducedMotion) {
       if (!resources || gl.isContextLost()) return;
       const { program, vao, locs } = resources;
       // biome-ignore lint/correctness/useHookAtTopLevel: WebGL API.
@@ -103,7 +107,7 @@ export function createLiquidRenderer(
         camera.viewport.y / worldScale,
       );
       gl.uniform2f(locs.camera, camera.center.x, camera.center.y);
-      gl.uniform1f(locs.time, time);
+      gl.uniform1f(locs.time, reducedMotion ? 0 : time);
       gl.uniform1i(locs.styleMode, style.mode);
       const [r, g, b] = style.baseColor;
       gl.uniform3f(locs.styleColor, r, g, b);
@@ -115,6 +119,11 @@ export function createLiquidRenderer(
       gl.uniform3f(locs.depths, ...config.backgroundDepths);
 
       const count = Math.min(blobs.length, MAX_BLOBS);
+      const animateGel = style.id === "gradient" && !reducedMotion;
+      let pullIndex = -1;
+      let pullX = 0;
+      let pullY = 0;
+      let mergeProgress = 0;
       gl.uniform1i(locs.blobCount, count);
       for (let i = 0; i < count; i++) {
         const blob = blobs[i];
@@ -129,7 +138,23 @@ export function createLiquidRenderer(
           blob.kind === "proposal" ? 1 : blob.kind === "fog" ? 2 : 0;
         orient[offset + 3] = blob.breathePhase;
         color.set(blob.materialTint, offset);
+
+        if (!animateGel || blob.kind !== "proposal") continue;
+        if (blob.phase.kind === "absorbing") {
+          mergeProgress = Math.min(1, blob.phase.elapsed / blob.phase.duration);
+        } else if (pullIndex === -1 && blob.status === "ready" && blob.anchor) {
+          // The visible blobs are already ordered by distance. Use the existing drift
+          // for the nearest one's visual stretch so it eases with the simulation.
+          pullIndex = i;
+          const dx = blob.position.x - blob.anchor.x;
+          const dy = blob.position.y - blob.anchor.y;
+          pullX = 0.42 * (dx * blob.orient.x + dy * blob.orient.y);
+          pullY = 0.42 * (dy * blob.orient.x - dx * blob.orient.y);
+        }
       }
+      gl.uniform1i(locs.pullIndex, mergeProgress > 0 ? -1 : pullIndex);
+      gl.uniform2f(locs.pull, pullX, pullY);
+      gl.uniform1f(locs.mergeProgress, mergeProgress);
       gl.uniform4fv(locs.posAxes, posAxes, 0, count * 4);
       gl.uniform4fv(locs.orient, orient, 0, count * 4);
       gl.uniform4fv(locs.color, color, 0, count * 4);

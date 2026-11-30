@@ -10,10 +10,14 @@ use crate::state::{now_rfc3339, AppState};
 use crate::world::PROPOSAL_REWARD;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+const OPENCODE_TIMEOUT: Duration = Duration::from_secs(600);
+const OUTPUT_TAIL_BYTES: usize = 16 * 1024;
 
 fn comment_for(path: &str, note: &str) -> String {
     let ext = path.rsplit('.').next().unwrap_or("");
@@ -159,7 +163,7 @@ fn opencode_run(
     let bin = which_opencode().ok_or_else(|| AppError::msg("needs_opencode"))?;
     let mut prompt = format!(
         "OnlyVibe implementer. Seed: {seed}\nTask: {title}\nAgreed plan JSON:\n{}\n\
-         Edit only these paths: {:?}. Keep changes small. Do not run destructive git commands.",
+         Edit only these existing files: {:?}. Keep changes small. Do not run destructive git commands.",
         serde_json::to_string(plan).unwrap_or_default(),
         plan.paths
     );
@@ -170,31 +174,106 @@ fn opencode_run(
         );
         prompt.push_str(fb);
     }
-    let mut child = Command::new(&bin)
-        .args(["run", "--auto", "--standalone", "--format", "json", &prompt])
+    run_opencode(&bin, repo_path, &prompt)
+}
+
+fn run_opencode(bin: &Path, repo_path: &str, prompt: &str) -> AppResult<()> {
+    let mut child = Command::new(bin)
+        .args(["run", "--auto", "--format", "json", prompt])
         .current_dir(repo_path)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| AppError::msg(format!("failed to start opencode: {e}")))?;
-    // Soft timeout ~10 minutes.
-    let deadline = std::time::Instant::now() + Duration::from_secs(600);
-    loop {
+    // Read both pipes while OpenCode runs so its event stream cannot block the child.
+    let stdout = child.stdout.take().map(drain_output);
+    let stderr = child.stderr.take().map(drain_output);
+    let deadline = Instant::now() + OPENCODE_TIMEOUT;
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(());
-                }
-                return Err(AppError::msg(format!("opencode exited with {status}")));
-            }
-            Ok(None) if std::time::Instant::now() > deadline => {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return Err(AppError::msg("opencode timed out"));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
-            Err(e) => return Err(AppError::msg(format!("opencode wait failed: {e}"))),
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AppError::msg(format!("opencode wait failed: {e}")));
+            }
         }
+    };
+    if status.success() {
+        return Ok(());
     }
+
+    let output = |pipe: Option<Receiver<Vec<u8>>>| {
+        pipe.and_then(|rx| rx.recv_timeout(Duration::from_millis(500)).ok())
+            .unwrap_or_default()
+    };
+    let stdout = output(stdout);
+    let stderr = output(stderr);
+    let detail = opencode_error_detail(&stdout, &stderr);
+    Err(AppError::msg(if let Some(detail) = detail {
+        format!("opencode exited with {status}: {detail}")
+    } else {
+        format!("opencode exited with {status}")
+    }))
+}
+
+fn drain_output(mut pipe: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut tail = Vec::new();
+        let mut buffer = [0; 4096];
+        while let Ok(count @ 1..) = pipe.read(&mut buffer) {
+            let excess = (tail.len() + count).saturating_sub(OUTPUT_TAIL_BYTES);
+            tail.drain(..excess);
+            tail.extend_from_slice(&buffer[..count]);
+        }
+        let _ = sender.send(tail);
+    });
+    receiver
+}
+
+fn opencode_error_detail(stdout: &[u8], stderr: &[u8]) -> Option<String> {
+    let json_error = String::from_utf8_lossy(stdout)
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).ok()?;
+            if event["type"] != "error" {
+                return None;
+            }
+            let error = &event["error"];
+            error["data"]["message"]
+                .as_str()
+                .or_else(|| error["message"].as_str())
+                .or_else(|| error["name"].as_str())
+                .map(str::to_owned)
+        });
+    let detail = json_error.or_else(|| {
+        let text = String::from_utf8_lossy(stderr);
+        let text = text.trim();
+        if text.starts_with("opencode run [message..]") {
+            return Some("the CLI rejected the launch arguments".into());
+        }
+        let diagnostic = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .take(2)
+            .collect::<Vec<_>>();
+        (!diagnostic.is_empty()).then(|| diagnostic.join(" "))
+    })?;
+    if context::looks_secret(&detail) {
+        return Some("OpenCode returned a credential-related diagnostic".into());
+    }
+    let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!detail.is_empty()).then(|| detail.chars().take(360).collect())
 }
 
 /// Resolve the OpenCode CLI binary (`ONLYVIBE_OPENCODE`, then PATH, then well-known install dirs).
@@ -258,6 +337,34 @@ fn first_nonempty_path_line(bytes: &[u8]) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(unix)]
+    #[test]
+    fn run_opencode_drains_events_and_reports_the_cli_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("opencode-mock");
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
+[ "$#" -eq 5 ] && [ "$1" = 'run' ] && [ "$2" = '--auto' ] \
+  && [ "$3" = '--format' ] && [ "$4" = 'json' ] && [ "$5" = 'test prompt' ] || exit 9
+head -c 131072 /dev/zero
+head -c 131072 /dev/zero >&2
+printf '\n%s\n' '{"type":"error","error":{"data":{"message":"No model configured"}}}'
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = run_opencode(&bin, dir.path().to_str().unwrap(), "test prompt").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "opencode exited with exit status: 1: No model configured"
+        );
+    }
 
     #[test]
     fn which_opencode_honors_env_override() {

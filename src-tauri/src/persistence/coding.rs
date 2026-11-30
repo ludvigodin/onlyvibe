@@ -285,10 +285,20 @@ impl Database {
             .map_err(AppError::from)
     }
 
-    pub fn ready_proposal_count(&self, walk_id: &str, revision: i64) -> AppResult<i64> {
+    pub fn ready_proposal_count_near(
+        &self,
+        walk_id: &str,
+        revision: i64,
+        x: f64,
+        z: f64,
+        radius: f64,
+    ) -> AppResult<i64> {
         Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM code_proposals WHERE walk_id=?1 AND status='ready' AND base_revision=?2",
-            params![walk_id, revision],
+            "SELECT COUNT(*) FROM code_proposals p
+             JOIN world_objects o ON o.id=p.object_id
+             WHERE p.walk_id=?1 AND p.status='ready' AND p.base_revision=?2 AND o.collected=0
+               AND (o.position_x-?3)*(o.position_x-?3)+(o.position_z-?4)*(o.position_z-?4)<=?5",
+            params![walk_id, revision, x, z, radius * radius],
             |r| r.get(0),
         )?)
     }

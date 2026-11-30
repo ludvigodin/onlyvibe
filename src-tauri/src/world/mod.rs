@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 pub const CHUNK_SIZE: f64 = 20.0;
 pub const GENERATION_RADIUS: f64 = 40.0;
+pub const PROPOSAL_REFILL_RADIUS: f64 = 10.0;
 pub const VISIBILITY_RADIUS: f64 = 20.0;
 pub const INTERACTION_RADIUS: f64 = 1.6;
 /// Points for each verified applied proposal.
@@ -118,14 +119,14 @@ pub(crate) fn stable_f64(seed: &str, salt: &str) -> f64 {
     (u64::from_le_bytes(bytes) as f64) / (u64::MAX as f64)
 }
 
-/// Spawn clearing: no proposal is placed within this radius of the avatar (clear center).
-pub const SPAWN_CLEAR_RADIUS: f64 = 3.0;
-/// Fog rim: new words appear in this band around the player (readable, approachable).
-const RIM_MIN_RADIUS: f64 = 6.0;
-const RIM_MAX_RADIUS: f64 = 12.0;
-const PROPOSAL_MIN_GAP: f64 = 2.2;
+const RIM_MIN_RADIUS: f64 = 5.8;
+const RIM_MAX_RADIUS: f64 = 9.2;
+// The map is wider than it is tall, and proposal labels need more room side by side.
+const RIM_ASPECT: f64 = 0.73;
+const PROPOSAL_GAP_X: f64 = 4.3;
+const PROPOSAL_GAP_Z: f64 = 2.1;
 
-/// Fog-rim placement with optional affinity toward a neighbor cluster. Deterministic for `(seed, key)`.
+/// Fill gaps around the player, using thematic affinity as a small preference.
 pub(crate) fn find_fog_rim_position(
     seed: &str,
     key: &str,
@@ -134,35 +135,52 @@ pub(crate) fn find_fog_rim_position(
     occupied: &[(f64, f64)],
     affinity: Option<(f64, f64)>,
 ) -> Option<(f64, f64)> {
-    let avoid = [(cx, cz, SPAWN_CLEAR_RADIUS)];
-    let base_angle = affinity
-        .map(|(ax, az)| (ax - cx).atan2(az - cz))
-        .unwrap_or(0.0);
-    for attempt in 0..48 {
-        let jitter =
-            (stable_f64(seed, &format!("{key}-{attempt}-a")) - 0.5) * std::f64::consts::TAU;
-        let angle = if affinity.is_some() {
-            // Stay near the neighbor cluster (±~50°) while still exploring the rim.
-            base_angle + jitter * 0.28
-        } else {
-            std::f64::consts::TAU * stable_f64(seed, &format!("{key}-{attempt}-full"))
-        };
+    let nearby_angles: Vec<f64> = occupied
+        .iter()
+        .filter_map(|&(x, z)| {
+            let dx = x - cx;
+            let dz = z - cz;
+            let distance = dx.hypot(dz);
+            (distance > 0.0 && distance <= PROPOSAL_REFILL_RADIUS)
+                .then(|| (dz / RIM_ASPECT).atan2(dx))
+        })
+        .collect();
+    let affinity_angle = affinity
+        .filter(|&(x, z)| (x - cx).hypot(z - cz) <= PROPOSAL_REFILL_RADIUS)
+        .map(|(x, z)| ((z - cz) / RIM_ASPECT).atan2(x - cx));
+
+    const CANDIDATES: usize = 48;
+    let start = stable_f64(seed, &format!("{key}-angle"));
+    let mut best = None;
+    let mut best_score = f64::NEG_INFINITY;
+    for attempt in 0..CANDIDATES {
+        let angle = std::f64::consts::TAU * (start + attempt as f64 / CANDIDATES as f64);
         let radius = RIM_MIN_RADIUS
-            + stable_f64(seed, &format!("{key}-{attempt}-r"))
-                * (RIM_MAX_RADIUS - RIM_MIN_RADIUS).max(0.5);
-        let px = cx + radius * angle.sin();
-        let pz = cz + radius * angle.cos();
-        let clear_of_zones = avoid
+            + stable_f64(seed, &format!("{key}-{attempt}-r")) * (RIM_MAX_RADIUS - RIM_MIN_RADIUS);
+        let (sin, cos) = angle.sin_cos();
+        let px = cx + radius * cos;
+        let pz = cz + radius * sin * RIM_ASPECT;
+        let nearest = occupied
             .iter()
-            .all(|(ax, az, r)| ((ax - px).powi(2) + (az - pz).powi(2)).sqrt() >= *r);
-        let clear_of_objects = occupied
+            .map(|(x, z)| ((x - px) / PROPOSAL_GAP_X).hypot((z - pz) / PROPOSAL_GAP_Z))
+            .fold(f64::INFINITY, f64::min);
+        if nearest < 0.78 {
+            continue;
+        }
+        let crowding = nearby_angles
             .iter()
-            .all(|(ox, oz)| ((ox - px).powi(2) + (oz - pz).powi(2)).sqrt() >= PROPOSAL_MIN_GAP);
-        if clear_of_zones && clear_of_objects {
-            return Some((px, pz));
+            .map(|occupied_angle| (angle - occupied_angle).cos())
+            .fold(-1.0, f64::max);
+        let affinity_score = affinity_angle.map_or(0.0, |a| 0.12 * (angle - a).cos());
+        // Prefer full label spacing, while allowing tighter gaps in a nearly full ring.
+        let overlap_penalty = 5.0 * (1.0 - nearest).max(0.0);
+        let score = -crowding + 0.22 * nearest.min(2.0) + affinity_score - overlap_penalty;
+        if score > best_score {
+            best = Some((px, pz));
+            best_score = score;
         }
     }
-    None
+    best
 }
 
 /// Ensure the world chunk row for a coordinate exists and return its id.
@@ -237,7 +255,7 @@ pub fn ensure_for_walk(
     z: f64,
 ) -> AppResult<Vec<WorldObjectDto>> {
     let meta = db.proposal_meta_for_walk(&walk.id)?;
-    let objects = db.objects_near(&walk.id, x, z, VISIBILITY_RADIUS + 5.0)?;
+    let objects = db.objects_near(&walk.id, x, z, VISIBILITY_RADIUS + 5.0, true)?;
     Ok(objects
         .iter()
         .filter_map(|o| match o.object_type.as_str() {
@@ -247,4 +265,31 @@ pub fn ensure_for_walk(
             _ => None,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proposals_fill_all_directions_even_with_affinity() {
+        let (cx, cz) = (25.0, -16.0);
+        for i in 0..40 {
+            let seed = format!("seed-{i}");
+            let mut occupied = Vec::new();
+            for j in 0..10 {
+                let key = format!("proposal:{j}");
+                let (x, z) =
+                    find_fog_rim_position(&seed, &key, cx, cz, &occupied, Some((cx + 6.0, cz)))
+                        .expect("the ring should have room for a full local buffer");
+                assert!((x - cx).hypot(z - cz) <= PROPOSAL_REFILL_RADIUS);
+                occupied.push((x, z));
+            }
+            for (right, below) in [(true, true), (true, false), (false, true), (false, false)] {
+                assert!(occupied
+                    .iter()
+                    .any(|&(x, z)| (x > cx) == right && (z > cz) == below));
+            }
+        }
+    }
 }

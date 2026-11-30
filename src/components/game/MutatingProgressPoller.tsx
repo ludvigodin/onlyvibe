@@ -1,20 +1,41 @@
 import { useEffect } from "react";
+import { onProposalResult, runningInTauri } from "../../services/tauri";
 import { useGameStore } from "../../stores/gameStore";
+import { isQueuedProposal } from "../../types/game";
 
 const CHUNK_MS = 1_200;
 
 /**
- * While `apply_proposal` (or commit) blocks IPC, poll world + board so HUD feed and
- * proposal statuses stay in sync with the backend pipeline.
+ * Follow queued proposals while the backend works independently of the map.
  */
 export function MutatingProgressPoller() {
   const mutating = useGameStore((s) => s.mutating);
+  const queueActive = useGameStore((s) => s.objects.some(isQueuedProposal));
   const sessionId = useGameStore((s) => s.sessionId);
   const refreshChunks = useGameStore((s) => s.refreshChunks);
   const bumpFeedPoll = useGameStore((s) => s.bumpFeedPoll);
+  const acceptProposalResult = useGameStore((s) => s.acceptProposalResult);
 
   useEffect(() => {
-    if (!mutating || !sessionId) return;
+    if (!runningInTauri()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void onProposalResult(({ sessionId, result }) => {
+      if (!disposed) acceptProposalResult(sessionId, result);
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(console.error);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [acceptProposalResult]);
+
+  useEffect(() => {
+    if ((!mutating && !queueActive) || !sessionId) return;
 
     let cancelled = false;
 
@@ -30,7 +51,7 @@ export function MutatingProgressPoller() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [mutating, sessionId, refreshChunks, bumpFeedPoll]);
+  }, [mutating, queueActive, sessionId, refreshChunks, bumpFeedPoll]);
 
   return null;
 }

@@ -1,7 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::persistence::{Database, OpenAiKeyStatus};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,6 +19,8 @@ pub struct AppState {
     pub keychain_enabled: bool,
     /// Walk ids with a code-generation job in flight (coalesces duplicate requests).
     pub generation_inflight: Mutex<HashSet<String>>,
+    /// One queue worker per walk. The value records a wake while that worker is running.
+    queue_workers: Mutex<HashMap<String, bool>>,
 }
 
 /// Max concurrent code-generation jobs across walks.
@@ -46,6 +48,7 @@ impl AppState {
             openai_key_in_keychain: Mutex::new(false),
             keychain_enabled: std::env::var_os("ONLYVIBE_DISABLE_KEYCHAIN").is_none(),
             generation_inflight: Mutex::new(HashSet::new()),
+            queue_workers: Mutex::new(HashMap::new()),
         })
     }
 
@@ -53,14 +56,52 @@ impl AppState {
     where
         F: FnOnce() -> AppResult<T>,
     {
-        let lock = {
-            let mut map = self.git_locks.lock();
-            map.entry(repo_path.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
+        let lock = self.repo_lock(repo_path);
         let _guard = lock.lock();
         f()
+    }
+
+    pub fn try_with_repo_lock<F, T>(&self, repo_path: &str, f: F) -> AppResult<Option<T>>
+    where
+        F: FnOnce() -> AppResult<T>,
+    {
+        let lock = self.repo_lock(repo_path);
+        let Some(_guard) = lock.try_lock() else {
+            return Ok(None);
+        };
+        f().map(Some)
+    }
+
+    fn repo_lock(&self, repo_path: &str) -> Arc<Mutex<()>> {
+        self.git_locks
+            .lock()
+            .entry(repo_path.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn request_queue_worker(&self, walk_id: &str) -> bool {
+        match self.queue_workers.lock().entry(walk_id.to_string()) {
+            Entry::Occupied(mut worker) => {
+                *worker.get_mut() = true;
+                false
+            }
+            Entry::Vacant(worker) => {
+                worker.insert(false);
+                true
+            }
+        }
+    }
+
+    /// Check for a new request and release the worker slot atomically.
+    pub fn queue_worker_requested_again(&self, walk_id: &str) -> bool {
+        let mut workers = self.queue_workers.lock();
+        if let Some(wake @ true) = workers.get_mut(walk_id) {
+            *wake = false;
+            return true;
+        }
+        workers.remove(walk_id);
+        false
     }
 
     /// Claim the single in-flight generation slot for a walk (None when busy or at global cap).
@@ -212,6 +253,16 @@ mod tests {
         let mut st = AppState::new(dir.path().join("t.db")).unwrap();
         st.keychain_enabled = false; // never touch the real OS keychain in tests
         (dir, st)
+    }
+
+    #[test]
+    fn queue_wake_during_drain_is_kept_for_another_pass() {
+        let (_dir, state) = state();
+        assert!(state.request_queue_worker("walk"));
+        assert!(!state.request_queue_worker("walk"));
+        assert!(state.queue_worker_requested_again("walk"));
+        assert!(!state.queue_worker_requested_again("walk"));
+        assert!(state.request_queue_worker("walk"));
     }
 
     #[test]

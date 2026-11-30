@@ -1,4 +1,5 @@
 import { isTauri, invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   ApplyProposalResult,
@@ -170,6 +171,16 @@ export async function applyProposal(
   return invoke<ApplyProposalResult>("apply_proposal", {
     args: { sessionId, objectId },
   });
+}
+
+type ProposalResultEvent = { sessionId: string; result: ApplyProposalResult };
+
+export function onProposalResult(
+  handler: (payload: ProposalResultEvent) => void,
+) {
+  return listen<ProposalResultEvent>("proposal-result", ({ payload }) =>
+    handler(payload),
+  );
 }
 
 export async function retryFailedProposal(

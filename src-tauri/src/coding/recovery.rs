@@ -1,7 +1,7 @@
 //! Recover from failed collect: retry the proposal orb or discard agent-edited paths.
 
 use super::council::AgreedPlan;
-use super::{check_workspace, load_walk_and_repo};
+use super::{check_workspace, load_walk_and_repo, reconcile_walk};
 use crate::error::{AppError, AppResult};
 use crate::git;
 use crate::state::AppState;
@@ -161,25 +161,39 @@ pub fn discard_failed_edits(
         }
     };
 
-    let restored =
-        state.with_repo_lock(&repo.path, || restore_scoped_paths(&repo.path, &scopes))?;
-
+    let (restored, blocked) = state.with_repo_lock(&repo.path, || {
+        let restored = restore_scoped_paths(&repo.path, &scopes)?;
+        let (current, ledger, locks) = {
+            let db = state.db.lock();
+            let current = db
+                .get_walk(&walk.id)?
+                .ok_or_else(|| AppError::NotFound("walk not found".into()))?;
+            (
+                current,
+                db.applied_ledger(&walk.id)?,
+                db.board_active_lock_paths(&walk.id)?,
+            )
+        };
+        let blocked = match check_workspace(&repo.path, &current, &ledger, &locks) {
+            Err(error) => Some(error.to_string()),
+            Ok(_) => reconcile_walk(state, &walk.id)?,
+        };
+        Ok((restored, blocked))
+    })?;
+    if let Some(error) = blocked {
+        return Ok(DiscardFailedResult {
+            success: false,
+            message: format!(
+                "Restored {} path(s) but workspace still blocked: {error}",
+                restored.len()
+            ),
+            object_id: object_id.to_string(),
+            proposal_id: proposal.id.clone(),
+            restored_paths: restored,
+        });
+    }
     {
         let db = state.db.lock();
-        let ledger = db.applied_ledger(&walk.id)?;
-        let locks = db.board_active_lock_paths(&walk.id)?;
-        if let Err(e) = check_workspace(&repo.path, &walk, &ledger, &locks) {
-            return Ok(DiscardFailedResult {
-                success: false,
-                message: format!(
-                    "Restored {} path(s) but workspace still blocked: {e}",
-                    restored.len()
-                ),
-                object_id: object_id.to_string(),
-                proposal_id: proposal.id.clone(),
-                restored_paths: restored,
-            });
-        }
         db.board_post(
             &walk.id,
             "system",

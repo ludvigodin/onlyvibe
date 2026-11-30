@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import {
+  fitWalkZoom,
+  WORLD_PX,
+  ZOOM_DEFAULT,
+} from "../../components/game/wordCloudMath";
 import { createCamera, screenToWorld, worldToScreen } from "./camera";
 
 {
@@ -18,6 +23,17 @@ import { createCamera, screenToWorld, worldToScreen } from "./camera";
   const mid = worldToScreen(cam, { x: 0, y: 0 }, 48);
   assert.equal(mid.x, 500);
   assert.equal(mid.y, 500);
+}
+
+{
+  const width = 900;
+  const height = 600;
+  const cam = createCamera(width, height, fitWalkZoom(width, height));
+  const east = worldToScreen(cam, { x: 9.2, y: 0 }, WORLD_PX);
+  const north = worldToScreen(cam, { x: 0, y: -6.72 }, WORLD_PX);
+  assert.ok(east.x <= width - 100, "leave room for a long proposal label");
+  assert.ok(north.y >= 50, "leave room above the north side of the ring");
+  assert.equal(fitWalkZoom(1280, 800), ZOOM_DEFAULT);
 }
 
 console.log("camera.test.ts ok");

@@ -21,14 +21,15 @@ import {
   setCodingPaused as setCodingPausedApi,
 } from "../services/tauri";
 import {
+  type ApplyProposalResult,
   type CreateWalkOptions,
   DEFAULT_CONSTANTS,
   type GameConstants,
+  isQueuedProposal,
   normalizeObject,
   type OpenRepositoryResult,
   type Position,
   type WorldObject,
-  type WorldObjectDto,
 } from "../types/game";
 import { mergeWorldObjects } from "./worldObjectMerge";
 
@@ -80,9 +81,12 @@ type GameStore = {
   resumeWalk: (sessionId: string) => Promise<void>;
   applyWalkState: (state: Awaited<ReturnType<typeof createWalk>>) => void;
   setPosition: (position: Position, distanceDelta: number) => void;
-  syncObjects: (dtos: WorldObjectDto[], revision?: number) => void;
   refreshChunks: (options?: { quiet?: boolean }) => Promise<void>;
-  tryApplyProposal: (objectId: string) => Promise<void>;
+  tryApplyProposal: (objectId: string) => Promise<boolean>;
+  acceptProposalResult: (
+    sessionId: string,
+    result: ApplyProposalResult,
+  ) => void;
   retryFailedProposal: (objectId: string) => Promise<void>;
   discardFailedEdits: (objectId: string) => Promise<void>;
   setPaused: (paused: boolean) => Promise<void>;
@@ -305,21 +309,6 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }));
   },
 
-  syncObjects: (dtos, revision) => {
-    const incoming = dtos
-      .map(normalizeObject)
-      .filter((o): o is WorldObject => o != null);
-    set((s) => {
-      if (revision != null && revision < s.workspaceRevision) {
-        return s;
-      }
-      return {
-        objects: mergeWorldObjects(s.objects, incoming, s.tombstones),
-        workspaceRevision: revision ?? s.workspaceRevision,
-      };
-    });
-  },
-
   refreshChunks: async (options) => {
     const quiet = options?.quiet ?? false;
     const { sessionId, position, refreshEpoch } = get();
@@ -329,14 +318,30 @@ export const useGameStore = create<GameStore>((set, get) => ({
     try {
       const nearby = await generateChunk(sessionId, position);
       if (get().refreshEpoch !== epoch || get().sessionId !== sessionId) return;
-      get().syncObjects(nearby.objects, nearby.workspaceRevision);
-      set({
-        pendingCount: nearby.pendingCount,
-        workspaceRevision: nearby.workspaceRevision,
-        generationStatus: nearby.generationStatus ?? null,
-        recoveryStatus: nearby.recoveryStatus ?? null,
-        codingPaused: nearby.codingPaused,
-        lastAppliedTitle: nearby.lastAppliedTitle ?? get().lastAppliedTitle,
+      set((s) => {
+        if (nearby.workspaceRevision < s.workspaceRevision) return s;
+        const incoming = nearby.objects
+          .map(normalizeObject)
+          .filter((o): o is WorldObject => o != null);
+        // World snapshots include the entire queue even when it is out of view.
+        const incomingIds = new Set(incoming.map((object) => object.id));
+        const revised = nearby.workspaceRevision > s.workspaceRevision;
+        const existing = s.objects.filter((object) => {
+          if (isQueuedProposal(object)) return incomingIds.has(object.id);
+          return (
+            !revised || object.type !== "proposal" || object.status !== "ready"
+          );
+        });
+        return {
+          objects: mergeWorldObjects(existing, incoming, s.tombstones),
+          score: nearby.score ?? s.score,
+          pendingCount: nearby.pendingCount,
+          workspaceRevision: nearby.workspaceRevision,
+          generationStatus: nearby.generationStatus ?? null,
+          recoveryStatus: nearby.recoveryStatus ?? null,
+          codingPaused: nearby.codingPaused,
+          lastAppliedTitle: nearby.lastAppliedTitle ?? s.lastAppliedTitle,
+        };
       });
     } catch (e) {
       if (get().refreshEpoch !== epoch || get().sessionId !== sessionId) return;
@@ -347,73 +352,112 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   tryApplyProposal: async (objectId) => {
-    const { sessionId } = get();
-    if (!sessionId) return;
-    // Allow queuing more ideas while agents work — only skip if this orb is already claimed.
-    const existing = get().objects.find((o) => o.id === objectId);
+    const { sessionId, objects, workspaceRevision } = get();
+    const existing = objects.find((object) => object.id === objectId);
     if (
-      existing &&
-      existing.type === "proposal" &&
-      (existing.status === "queued" ||
-        existing.status === "discussing" ||
-        existing.status === "implementing" ||
-        existing.status === "applying")
+      !sessionId ||
+      existing?.type !== "proposal" ||
+      existing.status !== "ready"
     ) {
-      return;
+      return false;
     }
 
+    // Keep the collected orb hidden while the backend records the queue receipt.
     set((s) => ({
-      mutating: true,
-      objects: s.objects.map((o) =>
-        o.id === objectId && o.type === "proposal"
-          ? { ...o, status: "queued" as const }
-          : o,
+      objects: s.objects.map((object) =>
+        object.id === objectId ? { ...existing, status: "applying" } : object,
       ),
       error: null,
     }));
+    const updateReceipt = (
+      status: "ready" | "queued",
+      error?: string,
+      revision?: number | null,
+    ) => {
+      set((s) => {
+        const stale =
+          status === "ready" &&
+          Math.max(s.workspaceRevision, revision ?? workspaceRevision) >
+            workspaceRevision;
+        return {
+          objects: s.objects.flatMap((object) => {
+            if (
+              object.id !== objectId ||
+              object.type !== "proposal" ||
+              object.status !== "applying"
+            ) {
+              return [object];
+            }
+            return stale ? [] : [{ ...object, status }];
+          }),
+          error: error ?? s.error,
+        };
+      });
+      void get().refreshChunks({ quiet: true });
+    };
 
     try {
-      const result = await applyProposalApi(sessionId, objectId);
-      if (result.success && (result.applied || result.alreadyApplied)) {
-        const tombs = new Set(get().tombstones);
-        tombs.add(objectId);
-        set((s) => ({
-          mutating: false,
-          score: result.score ?? s.score,
-          pendingCount: result.pendingCount ?? s.pendingCount,
-          workspaceRevision: result.workspaceRevision ?? s.workspaceRevision,
-          lastAppliedTitle: result.title ?? s.lastAppliedTitle,
-          lastCommitHash: result.commitHash ?? s.lastCommitHash,
-          tombstones: tombs,
-          objects: s.objects.filter((o) => o.id !== objectId),
-          error: null,
-        }));
-        await get().refreshChunks();
-      } else if (result.success && result.queued) {
-        // Still on the queue or agents picked it up — refresh statuses from the board.
-        set((s) => ({
-          mutating: false,
-          score: result.score ?? s.score,
-          workspaceRevision: result.workspaceRevision ?? s.workspaceRevision,
-          error: null,
-        }));
-        await get().refreshChunks({ quiet: true });
-      } else {
-        const needsOpenCode = result.message === "needs_opencode";
-        set((s) => ({
-          mutating: false,
-          error: needsOpenCode ? null : result.message,
-          generationStatus: needsOpenCode
-            ? "needs_opencode"
-            : s.generationStatus,
-        }));
-        await get().refreshChunks({ quiet: true });
+      const receipt = await applyProposalApi(sessionId, objectId);
+      if (get().sessionId !== sessionId) return false;
+      if (receipt.success && receipt.queued) {
+        updateReceipt("queued");
+        return true;
       }
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      set({ mutating: false, error: message });
-      await get().refreshChunks({ quiet: true });
+      if (receipt.success && (receipt.applied || receipt.alreadyApplied)) {
+        get().acceptProposalResult(sessionId, receipt);
+        return true;
+      }
+      updateReceipt("ready", receipt.message, receipt.workspaceRevision);
+    } catch (error) {
+      if (get().sessionId === sessionId) {
+        updateReceipt(
+          "ready",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
     }
+    return false;
+  },
+
+  acceptProposalResult: (sessionId, result) => {
+    if (get().sessionId !== sessionId) return;
+    if (result.success && (result.applied || result.alreadyApplied)) {
+      set((s) => {
+        const revision = result.workspaceRevision ?? s.workspaceRevision;
+        const revised = revision > s.workspaceRevision;
+        const current = revision >= s.workspaceRevision;
+        return {
+          tombstones: new Set([...s.tombstones, result.objectId]),
+          objects: s.objects.filter(
+            (object) =>
+              object.id !== result.objectId &&
+              (!revised ||
+                object.type !== "proposal" ||
+                object.status !== "ready"),
+          ),
+          score: current ? (result.score ?? s.score) : s.score,
+          pendingCount: current
+            ? (result.pendingCount ?? s.pendingCount)
+            : s.pendingCount,
+          workspaceRevision: Math.max(revision, s.workspaceRevision),
+          lastAppliedTitle: current
+            ? (result.title ?? s.lastAppliedTitle)
+            : s.lastAppliedTitle,
+          lastCommitHash: current
+            ? (result.commitHash ?? s.lastCommitHash)
+            : s.lastCommitHash,
+        };
+      });
+    } else if (!result.success) {
+      const missingOpenCode = result.message === "needs_opencode";
+      set((s) => ({
+        error: missingOpenCode ? null : result.message,
+        generationStatus: missingOpenCode
+          ? "needs_opencode"
+          : s.generationStatus,
+      }));
+    }
+    void get().refreshChunks({ quiet: true });
   },
 
   retryFailedProposal: async (objectId) => {

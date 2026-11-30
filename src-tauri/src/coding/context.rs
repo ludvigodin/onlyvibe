@@ -7,6 +7,7 @@
 use crate::error::{AppError, AppResult};
 use crate::git;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -381,6 +382,14 @@ pub fn is_path_allowed(path: &str) -> bool {
         Some((stem, ext)) if !stem.is_empty() => ALLOWED_EXTENSIONS.contains(&ext),
         _ => false,
     }
+}
+
+pub fn allowlisted_tracked_paths(root: &Path) -> AppResult<HashSet<String>> {
+    Ok(git::ls_files_stage(root, None)?
+        .into_iter()
+        .filter(|e| e.mode == "100644" && e.stage == "0" && is_path_allowed(&e.path))
+        .map(|e| e.path)
+        .collect())
 }
 
 /// Manifest / README path that may be summarized (extension may be json/toml/mod).

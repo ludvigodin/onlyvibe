@@ -509,9 +509,10 @@ export function StartScreen() {
                 onChange={(e) => setConsentApply(e.target.checked)}
               />
               <span>
-                <strong>Apply on contact</strong>
+                <strong>Apply swallowed proposals</strong>
                 <em>
-                  Walking into an idea writes that exact change to your files.
+                  OnlyVibe can apply a proposal to your files after you swallow
+                  it.
                 </em>
               </span>
             </label>

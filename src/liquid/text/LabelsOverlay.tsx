@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
 import { type Camera, worldToScreen } from "../sim/camera";
+import { smoothstep } from "../sim/math";
 import type { LiquidBlob } from "../sim/types";
 import {
   PROPOSAL_FONT_FAMILY,
@@ -50,10 +51,10 @@ export function LabelsOverlay({ blobs, camera, worldPx, inspectId }: Props) {
         const phase = blob.phase;
         const progress =
           phase.kind === "absorbing" ? phase.elapsed / phase.duration : 0;
-        const opacity = 1 - Math.min(1, progress * 1.45);
+        const opacity = 1 - smoothstep(0.24, 0.98, progress);
         if (opacity <= 0) return null;
 
-        const scale = camera.zoom * (1 - progress * 0.3);
+        const scale = camera.zoom * (1 - progress * 0.6);
         const w = (label.width * 0.5 + 5) * scale;
         const h = (label.height * 0.5 + 4) * scale;
         if (

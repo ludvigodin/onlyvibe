@@ -41,6 +41,19 @@ export type CodeProposalObject = BaseObject & {
 
 export type WorldObject = ActionObject | CodeProposalObject;
 
+export function isQueuedProposal(
+  object: WorldObject,
+): object is CodeProposalObject & {
+  status: "queued" | "discussing" | "implementing";
+} {
+  return (
+    object.type === "proposal" &&
+    (object.status === "queued" ||
+      object.status === "discussing" ||
+      object.status === "implementing")
+  );
+}
+
 type GitStatus = {
   available: boolean;
   version?: string | null;
@@ -78,6 +91,7 @@ export type OpenRepositoryResult = {
 export type GameConstants = {
   speed: number;
   visibilityRadius: number;
+  /** Ready proposals inside this distance count toward the refill target. */
   generationRadius: number;
   interactionRadius: number;
   chunkSize: number;
@@ -168,6 +182,7 @@ export type CreateWalkOptions = {
 
 export type NearbyWorld = {
   objects: WorldObjectDto[];
+  score: number;
   pendingCount: number;
   workspaceRevision: number;
   generationStatus?: string | null;
@@ -179,7 +194,7 @@ export type NearbyWorld = {
 export const DEFAULT_CONSTANTS: GameConstants = {
   speed: 5.5,
   visibilityRadius: 20,
-  generationRadius: 40,
+  generationRadius: 10,
   interactionRadius: 1.2,
   chunkSize: 20,
   proposalReward: 10,

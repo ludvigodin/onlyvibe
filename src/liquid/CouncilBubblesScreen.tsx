@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import type { BoardMessage } from "../services/tauri";
 import { useGameStore } from "../stores/gameStore";
+import { isQueuedProposal } from "../types/game";
 
 const MAX_BUBBLES = 6;
 
@@ -26,7 +27,11 @@ function formatBubble(m: BoardMessage): string {
 export function CouncilBubblesScreen() {
   const root = useRef<HTMLDivElement>(null);
   const boardFeed = useGameStore((s) => s.boardFeed);
-  const mutating = useGameStore((s) => s.mutating);
+  const working = useGameStore((s) =>
+    s.objects.some(
+      (object) => isQueuedProposal(object) && object.status !== "queued",
+    ),
+  );
   const refreshBoardFeed = useGameStore((s) => s.refreshBoardFeed);
   const sessionId = useGameStore((s) => s.sessionId);
   const refreshEpoch = useGameStore((s) => s.refreshEpoch);
@@ -35,11 +40,11 @@ export function CouncilBubblesScreen() {
   // refreshEpoch / feedPollEpoch: restart polling when feed is invalidated.
   // biome-ignore lint/correctness/useExhaustiveDependencies: epoch triggers
   useEffect(() => {
-    if (!sessionId || !mutating) return;
+    if (!sessionId || !working) return;
     void refreshBoardFeed();
     const id = window.setInterval(() => void refreshBoardFeed(), 800);
     return () => window.clearInterval(id);
-  }, [sessionId, mutating, refreshBoardFeed, refreshEpoch, feedPollEpoch]);
+  }, [sessionId, working, refreshBoardFeed, refreshEpoch, feedPollEpoch]);
 
   const msgs = useMemo(() => {
     return boardFeed
@@ -47,7 +52,7 @@ export function CouncilBubblesScreen() {
       .slice(-MAX_BUBBLES);
   }, [boardFeed]);
 
-  if (!mutating || !msgs.length) return null;
+  if (!working || !msgs.length) return null;
 
   return (
     <div ref={root} className="liquid-council" aria-live="polite">

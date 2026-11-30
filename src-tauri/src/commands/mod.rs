@@ -7,7 +7,7 @@ use crate::state::{now_rfc3339, AppState};
 use crate::world::{self, WorldObjectDto};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
@@ -124,7 +124,7 @@ fn constants() -> GameConstants {
     GameConstants {
         speed: world::PLAYER_SPEED,
         visibility_radius: world::VISIBILITY_RADIUS,
-        generation_radius: world::GENERATION_RADIUS,
+        generation_radius: world::PROPOSAL_REFILL_RADIUS,
         interaction_radius: world::INTERACTION_RADIUS,
         chunk_size: world::CHUNK_SIZE,
         proposal_reward: world::PROPOSAL_REWARD,
@@ -134,19 +134,52 @@ fn constants() -> GameConstants {
 }
 
 /// Start (or coalesce) proposal generation without blocking the spatial query.
-/// Fixture generation is offline and fast so it runs inline; OpenAI runs on a blocking worker
-/// with no database lock held across the network call.
-fn kick_generation(app: &AppHandle, state: &AppState, walk: &WalkRow, x: f64, z: f64) {
-    if coding::llm::fixture_agents() {
-        let _ = coding::generate_if_needed(state, &walk.id, x, z);
-    } else {
-        let handle = app.clone();
-        let walk_id = walk.id.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let st = handle.state::<AppState>();
-            let _ = coding::generate_if_needed(&st, &walk_id, x, z);
-        });
+fn kick_generation(app: &AppHandle, walk: &WalkRow, x: f64, z: f64) {
+    let handle = app.clone();
+    let walk_id = walk.id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<AppState>();
+        let _ = coding::generate_if_needed(&state, &walk_id, x, z);
+    });
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProposalResultEvent<'a> {
+    session_id: &'a str,
+    result: &'a coding::apply::ApplyResult,
+}
+
+fn kick_proposal_queue(app: &AppHandle, state: &AppState, session_id: &str) {
+    if !state.request_queue_worker(session_id) {
+        return;
     }
+    let app = app.clone();
+    let session_id = session_id.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        loop {
+            if let Err(error) = coding::apply::drain_queue(&state, &session_id, |result| {
+                let _ = app.emit(
+                    "proposal-result",
+                    ProposalResultEvent {
+                        session_id: &session_id,
+                        result: &result,
+                    },
+                );
+            }) {
+                let _ = state.db.lock().board_post(
+                    &session_id,
+                    "system",
+                    "queue",
+                    &format!("Queue stopped: {error}"),
+                );
+            }
+            if !state.queue_worker_requested_again(&session_id) {
+                break;
+            }
+        }
+    });
 }
 
 fn build_walk_state(
@@ -166,7 +199,6 @@ fn build_walk_state(
         db.get_walk(&walk.id)?
             .ok_or_else(|| AppError::NotFound("walk not found".into()))?
     };
-    kick_generation(app, state, &walk, walk.position_x, walk.position_z);
     let db = state.db.lock();
     let repo = db
         .get_repository(&walk.repository_id)?
@@ -174,7 +206,7 @@ fn build_walk_state(
     let objects = world::ensure_for_walk(&db, &walk, walk.position_x, walk.position_z)?;
     let pending_count = db.pending_coding_applications(&walk.id)?;
     let last_applied_title = db.last_applied_title(&walk.id)?;
-    Ok(WalkState {
+    let snapshot = WalkState {
         session_id: walk.id.clone(),
         repository_id: walk.repository_id.clone(),
         path: repo.path,
@@ -191,7 +223,11 @@ fn build_walk_state(
         recovery_status: walk.recovery_status.clone(),
         last_applied_title,
         coding_paused: walk.coding_paused,
-    })
+    };
+    drop(db);
+    kick_proposal_queue(app, state, &walk.id);
+    kick_generation(app, &walk, walk.position_x, walk.position_z);
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -384,6 +420,7 @@ pub struct GenerateChunkArgs {
 #[serde(rename_all = "camelCase")]
 pub struct NearbyWorld {
     pub objects: Vec<WorldObjectDto>,
+    pub score: i64,
     pub pending_count: i64,
     pub workspace_revision: i64,
     pub generation_status: Option<String>,
@@ -405,7 +442,7 @@ pub fn generate_chunk(
             .ok_or_else(|| AppError::NotFound("walk not found".into()))?
     };
     // Return nearby objects immediately and let the worker replenish proposals.
-    kick_generation(&app, &state, &walk, args.position[0], args.position[2]);
+    kick_generation(&app, &walk, args.position[0], args.position[2]);
     let db = state.db.lock();
     let walk = db
         .get_walk(&args.session_id)?
@@ -415,6 +452,7 @@ pub fn generate_chunk(
     let last_applied_title = db.last_applied_title(&walk.id)?;
     Ok(NearbyWorld {
         objects,
+        score: walk.score,
         pending_count,
         workspace_revision: walk.workspace_revision,
         generation_status: walk.generation_status.clone(),
@@ -431,15 +469,22 @@ pub struct ApplyProposalArgs {
     pub object_id: String,
 }
 
-/// Apply a proposal resolved entirely from backend state (the webview cannot supply a path or
-/// content). Points are awarded only after the verified write. The next `generate_chunk` poll
-/// replenishes proposals for the new revision at the avatar's current position.
+/// Persist the collect and return the queue receipt. The worker owns planning, edits and verification.
 #[tauri::command]
-pub fn apply_proposal(
-    state: State<'_, AppState>,
+pub async fn apply_proposal(
+    app: AppHandle,
     args: ApplyProposalArgs,
 ) -> Result<coding::apply::ApplyResult, AppError> {
-    coding::apply::apply_proposal(&state, &args.session_id, &args.object_id)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let receipt = coding::apply::enqueue_proposal(&state, &args.session_id, &args.object_id)?;
+        if receipt.queued {
+            kick_proposal_queue(&app, &state, &args.session_id);
+        }
+        Ok(receipt)
+    })
+    .await
+    .map_err(|error| AppError::msg(format!("could not enqueue proposal: {error}")))?
 }
 
 #[tauri::command]
@@ -451,11 +496,21 @@ pub fn retry_failed_proposal(
 }
 
 #[tauri::command]
-pub fn discard_failed_edits(
-    state: State<'_, AppState>,
+pub async fn discard_failed_edits(
+    app: AppHandle,
     args: ApplyProposalArgs,
 ) -> Result<coding::recovery::DiscardFailedResult, AppError> {
-    coding::recovery::discard_failed_edits(&state, &args.session_id, &args.object_id)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let result =
+            coding::recovery::discard_failed_edits(&state, &args.session_id, &args.object_id)?;
+        if result.success {
+            kick_proposal_queue(&app, &state, &args.session_id);
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|error| AppError::msg(format!("could not discard failed edits: {error}")))?
 }
 
 #[derive(Debug, Serialize)]
@@ -565,6 +620,7 @@ pub struct SetCodingPausedArgs {
 /// Pause or resume proposal generation for a coding walk.
 #[tauri::command]
 pub fn set_coding_paused(
+    app: AppHandle,
     state: State<'_, AppState>,
     args: SetCodingPausedArgs,
 ) -> Result<(), AppError> {
@@ -574,6 +630,10 @@ pub fn set_coding_paused(
         &args.session_id,
         if args.paused { Some("paused") } else { None },
     )?;
+    drop(db);
+    if !args.paused {
+        kick_proposal_queue(&app, &state, &args.session_id);
+    }
     Ok(())
 }
 
@@ -592,7 +652,7 @@ pub fn retry_generation(
         db.reset_failed_generation_jobs(&walk.id, walk.workspace_revision)?;
         walk
     };
-    kick_generation(&app, &state, &walk, walk.position_x, walk.position_z);
+    kick_generation(&app, &walk, walk.position_x, walk.position_z);
     Ok(())
 }
 

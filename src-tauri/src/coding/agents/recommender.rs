@@ -8,7 +8,6 @@ use crate::coding::{
     TARGET_READY_PROPOSALS,
 };
 use crate::error::{AppError, AppResult};
-use crate::git;
 use crate::persistence::CodeProposalRow;
 use crate::state::{now_rfc3339, AppState};
 use crate::world;
@@ -81,14 +80,6 @@ pub fn filter_likely_paths(
     out
 }
 
-fn allowlisted_tracked(root: &Path) -> AppResult<HashSet<String>> {
-    Ok(git::ls_files_stage(root, None)?
-        .into_iter()
-        .filter(|e| e.mode == "100644" && e.stage == "0" && context::is_path_allowed(&e.path))
-        .map(|e| e.path)
-        .collect())
-}
-
 /// Run the recommender for a walk (fixture or OpenAI). Called from `generate_with`.
 pub fn run(state: &AppState, walk_id: &str, x: f64, z: f64, want: usize) -> AppResult<usize> {
     let (walk, repo) = load_walk_and_repo(state, walk_id)?;
@@ -147,14 +138,21 @@ pub fn run(state: &AppState, walk_id: &str, x: f64, z: f64, want: usize) -> AppR
                 "no approved source files to recommend work for (need a tracked .txt/.md/source file)",
             ));
         }
-        let allowlisted = allowlisted_tracked(Path::new(&repo.path))?;
+        let allowlisted = context::allowlisted_tracked_paths(Path::new(&repo.path))?;
         Ok((walk, ctx, allowlisted))
     })?;
     let (walk, ctx, allowlisted) = ctx;
     let root = Path::new(&repo.path);
 
+    let avoid = diversity::avoid_titles_from_context(
+        &ctx.existing_ideas,
+        &ctx.recent_applied,
+        &ctx.skipped_or_failed,
+        &ctx.fail_notes,
+    );
+
     let items = if llm::fixture_agents() {
-        fixture_recommendations(&ctx, &neighbor_titles, want)
+        fixture_recommendations(&ctx, &avoid, want)
     } else {
         let key = state
             .get_openai_key()
@@ -176,17 +174,11 @@ pub fn run(state: &AppState, walk_id: &str, x: f64, z: f64, want: usize) -> AppR
         return Ok(0);
     }
     let mut occupied: Vec<(f64, f64)> = db
-        .objects_near(&walk.id, x, z, world::GENERATION_RADIUS)?
+        .objects_near(&walk.id, x, z, world::GENERATION_RADIUS, false)?
         .iter()
-        .filter(|o| o.object_type == "action" || !o.collected)
+        .filter(|o| !o.collected && o.status.as_deref() != Some("stale"))
         .map(|o| (o.position_x, o.position_z))
         .collect();
-    let avoid = diversity::avoid_titles_from_context(
-        &ctx.existing_ideas,
-        &ctx.recent_applied,
-        &ctx.skipped_or_failed,
-        &ctx.fail_notes,
-    );
     let mut batch_titles: Vec<String> = Vec::new();
     let mut inserted = 0;
     for item in items {
@@ -256,12 +248,18 @@ pub fn run(state: &AppState, walk_id: &str, x: f64, z: f64, want: usize) -> AppR
 
 fn fixture_recommendations(
     ctx: &context::CodeContext,
-    neighbors: &[String],
+    avoid: &[String],
     want: usize,
 ) -> Vec<RecommendItem> {
     let mut out = Vec::new();
+    let mut used_titles = avoid.to_vec();
     // Prefer signal-backed cards when cues are present (keeps fixture mode deterministic).
     for (title, summary, path) in ctx.signals.fixture_titles(want) {
+        let title = clean(&title, 80);
+        if diversity::is_near_duplicate(&title, &used_titles) {
+            continue;
+        }
+        used_titles.push(title.clone());
         let likely_paths = if context::is_path_allowed(&path) {
             vec![path]
         } else {
@@ -275,40 +273,43 @@ fn fixture_recommendations(
             effort: "S".into(),
         });
     }
-    let mut i = 0usize;
-    while out.len() < want {
-        let file = &ctx.files[i % ctx.files.len()];
-        let variant = i / ctx.files.len();
-        let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-        let title = if !neighbors.is_empty() {
-            let near = &neighbors[i % neighbors.len()];
-            if variant == 0 {
-                format!("Near “{near}”: refine {name}")
-            } else {
-                format!("Near “{near}”: extend {name} ({})", variant + 1)
+
+    // Later batches skip titles the walk has seen and use the next distinct idea.
+    for action in [
+        "Improve",
+        "Clarify intent in",
+        "Cover edge cases in",
+        "Reduce duplication in",
+        "Review error handling in",
+        "Check naming consistency in",
+        "Simplify branching in",
+        "Document assumptions in",
+        "Remove unused references from",
+        "Make examples easier to follow in",
+        "Check boundary conditions in",
+        "Tighten input validation in",
+    ] {
+        for file in &ctx.files {
+            if out.len() >= want {
+                return out;
             }
-        } else if variant == 0 {
-            format!("Improve {name}")
-        } else {
-            format!("Improve {name} ({})", variant + 1)
-        };
-        let effort = if variant == 0 { "S" } else { "M" };
-        out.push(RecommendItem {
-            title,
-            summary: format!(
-                "Recommendation based on {} for seed {:?} (neighbors: {})",
-                file.path,
-                ctx.seed,
-                neighbors.len()
-            ),
-            why: format!(
-                "Seed {:?} points at {}; small focused edit next",
-                ctx.seed, file.path
-            ),
-            likely_paths: vec![file.path.clone()],
-            effort: effort.into(),
-        });
-        i += 1;
+            let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+            let title = clean(&format!("{action} {name}"), 80);
+            if diversity::is_near_duplicate(&title, &used_titles) {
+                continue;
+            }
+            used_titles.push(title.clone());
+            out.push(RecommendItem {
+                title,
+                summary: format!("Review {} in the context of {:?}.", file.path, ctx.seed),
+                why: format!(
+                    "A small, focused change in {} can advance this walk.",
+                    file.path
+                ),
+                likely_paths: vec![file.path.clone()],
+                effort: "S".into(),
+            });
+        }
     }
     out
 }
@@ -322,7 +323,8 @@ fn openai_recommendations(
     let mut user = format!(
         "Starting intention:\n{}\n\nPropose at most {} independent build recommendations for this repository. \
          Each recommendation needs: title, summary, why (why this task now), likely_paths[] \
-         (repo-relative files that already exist and would be touched), and effort (\"S\" or \"M\"). \
+         (existing tracked text or source files to edit in place), and effort (\"S\" or \"M\"). \
+         Recommend changes that can be completed without creating files or generating binary assets. \
          Do NOT include file contents or patches.\n\
          Ground tasks in the briefing below (tree, manifests, Signals, recent commits, focused excerpts). \
          Prefer signal-backed work first: TODOs/FIXMEs, incomplete stubs, thin/missing tests near seed code, \
@@ -414,7 +416,13 @@ pub fn generate_recommendations(
         let walk = db
             .get_walk(walk_id)?
             .ok_or_else(|| AppError::NotFound("walk not found".into()))?;
-        let ready = db.ready_proposal_count(walk_id, walk.workspace_revision)?;
+        let ready = db.ready_proposal_count_near(
+            walk_id,
+            walk.workspace_revision,
+            x,
+            z,
+            world::PROPOSAL_REFILL_RADIUS,
+        )?;
         (TARGET_READY_PROPOSALS - ready).clamp(1, 3) as usize
     };
     match run(state, walk_id, x, z, want) {
@@ -491,7 +499,7 @@ mod tests {
     fn filter_likely_paths_drops_invalid_keeps_tracked() {
         let dir = tiny_repo();
         let root = dir.path();
-        let allow = allowlisted_tracked(root).unwrap();
+        let allow = context::allowlisted_tracked_paths(root).unwrap();
         assert!(allow.contains("src/a.rs"));
         let filtered = filter_likely_paths(
             &[
@@ -516,7 +524,7 @@ mod tests {
     fn empty_likely_paths_after_filter_is_ok() {
         let dir = tiny_repo();
         let root = dir.path();
-        let allow = allowlisted_tracked(root).unwrap();
+        let allow = context::allowlisted_tracked_paths(root).unwrap();
         let filtered = filter_likely_paths(
             &["does/not/exist.rs".into(), "../nope.rs".into()],
             root,

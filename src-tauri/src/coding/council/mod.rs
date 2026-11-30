@@ -7,10 +7,13 @@ pub mod apply;
 pub mod commit;
 
 use crate::coding::agents::llm;
+use crate::coding::context;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashSet;
+use std::path::Path;
 
 pub const MAX_COUNCILS: i64 = 2;
 
@@ -92,7 +95,8 @@ fn format_task_brief(
 fn plan_schema_blurb() -> &'static str {
     "Respond JSON only with:\n\
      - message: short board note\n\
-     - goal, steps[], paths[] (non-empty repo-relative files to edit)\n\
+     - goal, steps[], paths[] (non-empty paths to existing tracked source or text files)\n\
+     Complete the work with edits to those existing files only. Do not plan to create files or binary assets.\n\
      - verify[][] optional argv-only commands to prove the project works \
      (e.g. [[\"cargo\",\"test\"]], [[\"npm\",\"test\"]], [[\"pytest\",\"-q\"]]). \
      Prefer real project checks over nothing. No shell metacharacters.\n\
@@ -104,6 +108,7 @@ fn plan_schema_blurb() -> &'static str {
 pub fn deliberate(
     state: &AppState,
     walk_id: &str,
+    repo_path: &str,
     seed: &str,
     proposal_id: &str,
     title: &str,
@@ -112,7 +117,7 @@ pub fn deliberate(
     likely_paths: &[String],
     effort: &str,
 ) -> AppResult<AgreedPlan> {
-    let task = format_task_brief(title, summary, why, likely_paths, effort);
+    let mut task = format_task_brief(title, summary, why, likely_paths, effort);
     {
         let db = state.db.lock();
         db.board_post(
@@ -127,11 +132,20 @@ pub fn deliberate(
         return fixture_council(state, walk_id, proposal_id, title);
     }
 
+    let tracked = context::allowlisted_tracked_paths(Path::new(repo_path))?;
+    if tracked.is_empty() {
+        return Err(AppError::msg(
+            "This repository has no editable tracked source or text files",
+        ));
+    }
+    let tree = context::format_path_tree(&tracked.iter().cloned().collect::<Vec<_>>());
+    task.push_str(&format!("\nEditable tracked files:\n{tree}"));
     let key = state
         .get_openai_key()
         .ok_or_else(|| AppError::msg("OpenAI API key required for council"))?;
 
-    let (planner_msg, draft) = plan_with_retry(state, &key, walk_id, seed, &task, effort)?;
+    let (planner_msg, draft) =
+        plan_with_retry(state, &key, walk_id, seed, &task, effort, &tracked)?;
     {
         let db = state.db.lock();
         let note = if planner_msg.trim().is_empty() {
@@ -142,7 +156,7 @@ pub fn deliberate(
         db.board_post(walk_id, "planner", "plan", &note)?;
     }
 
-    let plan = critic_pass(state, &key, walk_id, seed, &task, &draft)?;
+    let plan = critic_pass(state, &key, walk_id, seed, &task, &draft, &tracked)?;
     finalize_plan(state, walk_id, proposal_id, "critic", plan)
 }
 
@@ -153,9 +167,10 @@ fn plan_with_retry(
     seed: &str,
     task: &str,
     effort: &str,
+    tracked: &HashSet<String>,
 ) -> AppResult<(String, AgreedPlan)> {
     let (msg, draft) = call_planner(state, key, walk_id, seed, task, effort, None)?;
-    match normalize_plan(draft) {
+    match validate_plan(draft, tracked) {
         Ok(plan) => Ok((msg, plan)),
         Err(first_err) => {
             let (msg2, retry) = call_planner(
@@ -167,7 +182,7 @@ fn plan_with_retry(
                 effort,
                 Some(&first_err.to_string()),
             )?;
-            let plan = normalize_plan(retry).map_err(|e| {
+            let plan = validate_plan(retry, tracked).map_err(|e| {
                 AppError::msg(format!(
                     "planner returned invalid paths after retry: {e} (first: {first_err})"
                 ))
@@ -208,7 +223,11 @@ fn call_planner(
         }
     );
     if user.len() > 12_000 {
-        user.truncate(12_000);
+        let mut end = 12_000;
+        while !user.is_char_boundary(end) {
+            end -= 1;
+        }
+        user.truncate(end);
     }
     let content = llm::chat_json(
         key,
@@ -231,6 +250,7 @@ fn critic_pass(
     seed: &str,
     task: &str,
     draft: &AgreedPlan,
+    tracked: &HashSet<String>,
 ) -> AppResult<AgreedPlan> {
     let (brief, inbox) = {
         let db = state.db.lock();
@@ -253,7 +273,8 @@ fn critic_pass(
         key,
         llm::ModelTier::Plan,
         "You are an OnlyVibe critic. Approve a sound plan or tighten paths/verify/commit. \
-         Keep paths non-empty and repo-relative. Never invent secrets.",
+         Keep paths non-empty and limit changes to the editable tracked source or text files. \
+         Never invent secrets.",
         &user,
     )?;
     let reply: CriticReply = serde_json::from_str(&content)
@@ -276,7 +297,7 @@ fn critic_pass(
         return Ok(draft.clone());
     }
     let revised = reply.plan.unwrap();
-    match normalize_plan(revised) {
+    match validate_plan(revised, tracked) {
         Ok(plan) => Ok(plan),
         Err(e) => {
             let db = state.db.lock();
@@ -289,6 +310,16 @@ fn critic_pass(
             Ok(draft.clone())
         }
     }
+}
+
+fn validate_plan(plan: AgreedPlan, tracked: &HashSet<String>) -> AppResult<AgreedPlan> {
+    let plan = normalize_plan(plan)?;
+    if let Some(path) = plan.paths.iter().find(|path| !tracked.contains(*path)) {
+        return Err(AppError::msg(format!(
+            "{path} is not an editable tracked source or text file. Choose an existing path from the repository tree."
+        )));
+    }
+    Ok(plan)
 }
 
 fn fixture_council(
@@ -362,6 +393,28 @@ fn finalize_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plans_can_only_edit_approved_tracked_paths() {
+        let tracked = HashSet::from(["idea.txt".to_string()]);
+        let plan = AgreedPlan {
+            goal: "Draft the navigation wireframe".into(),
+            steps: vec![],
+            paths: vec!["./idea.txt".into()],
+            verify: vec![],
+            commit: false,
+        };
+        assert_eq!(
+            validate_plan(plan.clone(), &tracked).unwrap().paths,
+            ["idea.txt"]
+        );
+        for path in ["docs/new-notes.txt", "designs/wireframes.sketch"] {
+            let mut unsupported = plan.clone();
+            unsupported.paths.push(path.into());
+            let error = validate_plan(unsupported, &tracked).unwrap_err();
+            assert!(error.to_string().contains(path), "{error}");
+        }
+    }
 
     #[test]
     fn normalize_plan_rejects_empty_paths() {

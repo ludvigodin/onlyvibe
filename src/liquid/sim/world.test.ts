@@ -26,6 +26,16 @@ function proposal(
   };
 }
 
+const runningWalk = {
+  visibilityRadius: 20,
+  interactionRadius: 1.6,
+  speed: 5.5,
+  targetReady: 10,
+  generationStatus: "ready",
+  mutating: false,
+  paused: false,
+};
+
 {
   let collected: string[] = [];
   const sim = new LiquidWorldSim(
@@ -34,21 +44,18 @@ function proposal(
     { x: 0, y: 0 },
     {
       onMoved: () => {},
-      onCollect: (id) => collected.push(id),
+      onCollect: (id) => {
+        assert.ok(!sim.entities.some((blob) => blob.id === id));
+        collected.push(id);
+      },
       onWalkSpeed: () => {},
     },
   );
 
   sim.sync({
+    ...runningWalk,
     proposals: [proposal("a", 0.5, 0)],
-    visibilityRadius: 20,
-    interactionRadius: 1.6,
-    speed: 5.5,
-    targetReady: 10,
-    generationStatus: "ready",
-    mutating: false,
     reducedMotion: true,
-    paused: false,
   });
 
   assert.equal(sim.entities.length, 1);
@@ -61,7 +68,13 @@ function proposal(
   sim.player.baseAxes = { x: 1.1, y: 1.1 };
   sim.player.axes = { x: 1.1, y: 1.1 };
 
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 36; i++) {
+    sim.step(1 / 60);
+  }
+  assert.equal(sim.entities[0].phase.kind, "absorbing");
+  assert.deepEqual(collected, []);
+
+  for (let i = 0; i < 120; i++) {
     sim.step(1 / 60);
   }
 
@@ -73,15 +86,9 @@ function proposal(
   // Exactly-once: sync same id as ready again should not re-collect if still applied
   collected = [];
   sim.sync({
+    ...runningWalk,
     proposals: [proposal("a", 0.2, 0)],
-    visibilityRadius: 20,
-    interactionRadius: 1.6,
-    speed: 5.5,
-    targetReady: 10,
-    generationStatus: "ready",
-    mutating: false,
     reducedMotion: true,
-    paused: false,
   });
   // Force another absorb attempt if entity exists
   const ent = sim.entities.find((e) => e.id === "a");
@@ -90,6 +97,65 @@ function proposal(
     for (let i = 0; i < 200; i++) sim.step(1 / 60);
   }
   assert.equal(collected.length, 0);
+}
+
+{
+  const sim = new LiquidWorldSim(
+    800,
+    600,
+    { x: 0, y: 0 },
+    {
+      onMoved: () => {},
+      onCollect: () =>
+        assert.fail("A graze or early retreat should never collect"),
+      onWalkSpeed: () => {},
+    },
+  );
+  sim.sync({
+    ...runningWalk,
+    proposals: [proposal("edge", 2.25, 0)],
+    reducedMotion: false,
+  });
+  const blob = sim.entities[0];
+  blob.baseAxes = { x: 1.2, y: 1.2 };
+  blob.axes = { ...blob.baseAxes };
+
+  for (let i = 0; i < 90; i++) sim.step(1 / 60);
+  assert.equal(blob.phase.kind, "free");
+
+  sim.player.position.x = 0.9;
+  sim.step(1 / 60);
+  assert.equal(blob.phase.kind, "absorbing");
+  sim.player.position.x = -0.8;
+  sim.step(1 / 60);
+  assert.equal(blob.phase.kind, "free");
+  assert.ok(
+    sim.drainEvents().some((event) => event.type === "AbsorptionCancelled"),
+  );
+}
+
+{
+  const collected: string[] = [];
+  const sim = new LiquidWorldSim(
+    800,
+    600,
+    { x: 0, y: 0 },
+    {
+      onMoved: () => {},
+      onCollect: (id) => collected.push(id),
+      onWalkSpeed: () => {},
+    },
+  );
+  sim.sync({
+    ...runningWalk,
+    proposals: [proposal("nearby", 7, 0)],
+    reducedMotion: true,
+  });
+  sim.swallowProposal("nearby");
+  assert.equal(sim.entities[0].phase.kind, "absorbing");
+  assert.deepEqual(collected, []);
+  for (let i = 0; i < 120; i++) sim.step(1 / 60);
+  assert.deepEqual(collected, ["nearby"]);
 }
 
 {
@@ -127,22 +193,16 @@ function proposal(
     },
   );
   sim.sync({
+    ...runningWalk,
     proposals: [proposal("cancelled", 0.5, 0)],
-    visibilityRadius: 20,
-    interactionRadius: 1.6,
-    speed: 5.5,
-    targetReady: 10,
-    generationStatus: "ready",
-    mutating: false,
     reducedMotion: false,
-    paused: false,
   });
   const playerMass = sim.player.mass;
   const blob = sim.entities[0];
   const blobMass = blob.mass;
   const axes = { ...blob.baseAxes };
 
-  for (let i = 0; i < 12; i++) sim.step(1 / 60);
+  for (let i = 0; i < 38; i++) sim.step(1 / 60);
   assert.equal(blob.phase.kind, "absorbing");
   assert.ok(sim.player.mass > playerMass);
 

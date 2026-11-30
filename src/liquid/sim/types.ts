@@ -11,7 +11,8 @@ type BlobPhase =
       duration: number;
       initialMass: number;
       initialAxes: Vec2;
-      cancelable: boolean;
+      initialOffset: Vec2;
+      startedByContact: boolean;
     }
   | { kind: "consumed" };
 

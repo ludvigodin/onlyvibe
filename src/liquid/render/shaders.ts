@@ -26,6 +26,9 @@ uniform float uMetallic;
 uniform float uOpacity;
 uniform float uRefraction;
 uniform vec3 uDepths;
+uniform int uPullIndex;
+uniform vec2 uPull;
+uniform float uMergeProgress;
 
 // xy: world position, zw: semi-axes
 uniform vec4 uBlobPosAxes[48];
@@ -34,6 +37,37 @@ uniform vec4 uBlobOrient[48];
 uniform vec4 uBlobColor[48];
 
 out vec4 fragColor;
+
+float contourRadius(vec2 q, float kind, float phase) {
+  vec2 squared = q * q;
+  float radial = squared.x + squared.y;
+  if (kind == 2.0) return radial;
+
+  vec2 direction = q * inversesqrt(max(radial, 0.0001));
+  float x = direction.x;
+  float y = direction.y;
+  // Low angular harmonics give each blob a few broad, slowly shifting folds.
+  vec2 wave = vec2(x * (4.0 * x * x - 3.0), y * (3.0 - 4.0 * y * y));
+  float angle = phase + uTime * 0.34;
+  float fold = dot(wave, vec2(cos(angle), sin(angle)));
+  float bias = dot(direction, vec2(cos(phase), sin(phase)));
+  float contour = 1.0 + 0.075 * fold + 0.075 * bias;
+
+  // Round the shoulders while retaining room for multiline labels.
+  if (kind == 1.0) return mix(radial, length(squared), 0.45) * contour;
+  return radial * (0.5 * contour + 0.5);
+}
+
+vec3 gelBody(vec3 backdrop, vec3 tint, vec2 local, float ripple) {
+  float depth = smoothstep(-0.74, 0.92, dot(local, vec2(0.41, 0.91)));
+  vec3 tinted = mix(backdrop, tint, 0.30 + 0.26 * depth);
+
+  // A broad reflection in the upper left gives the gel a lit surface and a colored core.
+  vec2 highlight = (local - vec2(-0.32, -0.39)) * vec2(1.08, 1.48);
+  float pearl = exp(-dot(highlight, highlight));
+  vec3 body = mix(tinted, vec3(0.99, 1.0, 0.98), 0.13 + 0.50 * pearl);
+  return mix(body, vec3(0.95, 1.0, 0.99), ripple * 0.22);
+}
 
 vec3 background(vec2 uv, vec2 world) {
   vec3 col = vec3(0.937, 0.944, 0.907);
@@ -55,11 +89,13 @@ void main() {
   vec2 uv = vec2(gl_FragCoord.x, uResolution.y - gl_FragCoord.y) / uResolution;
   vec2 world = (uv - 0.5) * uViewWorld + uCamera;
   vec3 bg = background(uv, world);
+  bool softLiquid = uStyleMode == 1;
 
   float playerField = 0.0;
   float proposalField = 0.0;
   float tintWeight = 0.0;
   float fog = 0.0;
+  float mergeLight = 0.0;
   vec3 tintSum = vec3(0.0);
   vec2 localSum = vec2(0.0);
   for (int i = 0; i < 48; i++) {
@@ -71,11 +107,15 @@ void main() {
     if (max(abs(d.x), abs(d.y)) > reach) continue;
     vec2 q = vec2(dot(d, orient.xy), dot(d, vec2(-orient.y, orient.x))) /
       max(shape.zw, vec2(0.001));
-    vec2 q2 = q * q;
-    float radius = q2.x + q2.y;
-    if (orient.z == 1.0) radius = mix(radius, length(q2), 0.70);
-    // A small asymmetry breaks the contour without moving the text's center.
-    radius *= 1.0 + 0.06 * (clamp(q.x * q.y, -1.0, 1.0) + clamp(q.y, -1.0, 1.0) * sin(orient.w + uTime * 0.63));
+    float radius = contourRadius(q, orient.z, orient.w);
+    if (i == uPullIndex) {
+      radius *= 1.0 - clamp(dot(q, uPull), -0.16, 0.16);
+    }
+    if (orient.z == 0.0 && uMergeProgress > 0.0) {
+      float wave = (length(q) - mix(0.16, 1.12, uMergeProgress)) / 0.21;
+      mergeLight = exp(-wave * wave) * sin(3.14159 * uMergeProgress);
+      radius *= 1.0 - 0.065 * mergeLight;
+    }
     float kernel = max(0.0, 1.0 - radius / 2.28);
     float strength = kernel * kernel * 3.173;
     vec4 color = uBlobColor[i];
@@ -88,7 +128,9 @@ void main() {
     else proposalField = max(proposalField, strength);
     float weight = strength * strength * color.a;
     tintSum += color.rgb * weight;
-    localSum += q * weight;
+    // The light is fixed on screen even when an elongated player turns.
+    vec2 lightSpace = softLiquid ? q.x * orient.xy + q.y * vec2(-orient.y, orient.x) : q;
+    localSum += lightSpace * weight;
     tintWeight += weight;
   }
 
@@ -104,6 +146,8 @@ void main() {
 
   if (uStyleMode == 0) {
     body = mix(pigment, vec3(0.97), 0.27);
+  } else if (softLiquid) {
+    body = gelBody(bg, hue, local, mergeLight);
   } else if (uStyleMode == 2) {
     body += vec3(0.035, 0.10, 0.135) * exp(-abs(field - 1.21) * 3.5);
   } else if (uStyleMode == 3) {
@@ -122,18 +166,23 @@ void main() {
   float light = dot(outward, normalize(vec2(-0.52, -0.85)));
   float edge = abs(field - 1.0);
   float bevel = exp(-edge * mix(14.0, 5.5, uRoughness));
-  if (uStyleMode != 0) {
-    body = mix(body, hue * 0.71, bevel * (0.23 - 0.13 * light));
-    float gloss = max(light, 0.0) * exp(-abs(field - 1.08) * 22.0);
-    body += vec3(gloss * (0.21 + 0.12 * (1.0 - uRoughness)));
+  if (uStyleMode != 0 && !softLiquid) {
+    float rimLight = max(light, 0.0);
+    body = mix(body, hue * 0.76, bevel * (0.21 - 0.13 * light));
+    float gloss = rimLight * rimLight * exp(-abs(field - 1.06) * 17.0);
+    body = mix(body, vec3(0.99, 1.0, 0.97), gloss * (0.60 - 0.15 * uRoughness));
     body -= vec3(slope * 0.047);
   }
 
   float aa = max(0.003, fwidth(field) * 0.75);
-  float surface = smoothstep(1.0 - aa, 1.0 + aa, field);
+  // The gel has a softly defined body over a broader falloff near its edge.
+  float surface = softLiquid
+    ? smoothstep(0.84 - aa, 1.14 + aa, field)
+    : smoothstep(0.975 - aa, 1.025 + aa, field);
   float softness = smoothstep(0.22, 1.0, field);
   bg = mix(bg, vec3(0.73, 0.84, 0.80), clamp(fog * 0.19, 0.0, 0.28));
-  bg = mix(bg, hue * 0.73, softness * (0.09 + 0.10 * max(0.0, -light)));
+  float shadow = softLiquid ? 0.045 + 0.09 * slope : 0.09 + 0.10 * max(0.0, -light);
+  bg = mix(bg, hue * (softLiquid ? 0.88 : 0.73), softness * shadow);
   bg += softness * uGlow * vec3(0.055, 0.085, 0.095);
 
   fragColor = vec4(mix(bg, body, surface), 1.0);

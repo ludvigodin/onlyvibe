@@ -154,69 +154,19 @@ impl ApplyResult {
     }
 }
 
-/// Test-only crash simulation (kept for API compat; unused in council pipeline).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fault {
-    AfterJournal,
-    AfterWrite,
-}
-
-pub fn apply_proposal(
-    state: &AppState,
-    session_id: &str,
-    object_id: &str,
-) -> AppResult<ApplyResult> {
-    apply_proposal_with(state, session_id, object_id, None)
-}
-
-pub(crate) fn apply_proposal_with(
-    state: &AppState,
-    session_id: &str,
-    object_id: &str,
-    _fault: Option<Fault>,
-) -> AppResult<ApplyResult> {
-    let enqueued = enqueue_proposal(state, session_id, object_id)?;
-    if !enqueued.success {
-        return Ok(enqueued);
-    }
-    // Drain what we can now (this idea and any earlier queued work under the cap).
-    let mut last = enqueued;
-    loop {
-        let Some(next) = process_one_queued(state, session_id)? else {
-            break;
-        };
-        last = next;
-        if !last.success && !last.queued {
-            break;
-        }
-        // Keep draining while slots free and queue non-empty.
-        let more = {
-            let db = state.db.lock();
-            db.board_active_councils(session_id)? < MAX_COUNCILS
-                && db
-                    .board_active_task_summaries(session_id)?
-                    .iter()
-                    .any(|(_, s)| s == "queued")
-        };
-        if !more {
-            break;
-        }
-    }
-    Ok(last)
-}
-
 /// Put a ready recommendation on the agent queue (idempotent if already queued).
 pub fn enqueue_proposal(
     state: &AppState,
     session_id: &str,
     object_id: &str,
 ) -> AppResult<ApplyResult> {
-    let (walk, _repo) = load_walk_and_repo(state, session_id)?;
-    let proposal = {
-        let db = state.db.lock();
-        db.get_proposal_by_object(object_id)?
-            .ok_or_else(|| AppError::NotFound("proposal not found".into()))?
-    };
+    let db = state.db.lock();
+    let walk = db
+        .get_walk(session_id)?
+        .ok_or_else(|| AppError::NotFound("walk not found".into()))?;
+    let proposal = db
+        .get_proposal_by_object(object_id)?
+        .ok_or_else(|| AppError::NotFound("proposal not found".into()))?;
     if proposal.walk_id != walk.id {
         return Err(AppError::msg("proposal does not belong to this walk"));
     }
@@ -227,7 +177,6 @@ pub fn enqueue_proposal(
         ));
     }
     if matches!(proposal.status.as_str(), "done" | "applied") {
-        let db = state.db.lock();
         let mut r = ApplyResult::failure(object_id, "Already completed");
         r.success = true;
         r.already_applied = true;
@@ -259,7 +208,7 @@ pub fn enqueue_proposal(
         });
     }
     if proposal.status != "ready" || proposal.base_revision != walk.workspace_revision {
-        return Ok(ApplyResult::failure(
+        let mut receipt = ApplyResult::failure(
             object_id,
             format!(
                 "Recommendation is {}; new options are being generated",
@@ -269,26 +218,18 @@ pub fn enqueue_proposal(
                     proposal.status.as_str()
                 }
             ),
-        ));
+        );
+        receipt.workspace_revision = Some(walk.workspace_revision);
+        return Ok(receipt);
     }
 
-    {
-        let db = state.db.lock();
-        let open = db.open_commit_batches(&walk.id)?;
-        if !open.is_empty() {
-            return Ok(ApplyResult::failure(
-                object_id,
-                "A previous Git commit is still recovering — wait or resolve recovery before collecting more",
-            ));
-        }
-        db.board_enqueue_collect(&walk.id, &proposal.id)?;
-        let _ = db.board_post(
-            &walk.id,
-            "system",
-            "queue",
-            &format!("Queued: {}", proposal.title),
-        );
-    }
+    db.board_enqueue_collect(&walk.id, &proposal.id)?;
+    let _ = db.board_post(
+        &walk.id,
+        "system",
+        "queue",
+        &format!("Queued: {}", proposal.title),
+    );
 
     Ok(ApplyResult {
         success: true,
@@ -313,6 +254,12 @@ pub fn process_one_queued(state: &AppState, session_id: &str) -> AppResult<Optio
     let (walk, repo) = load_walk_and_repo(state, session_id)?;
     let task = {
         let db = state.db.lock();
+        if walk.coding_paused
+            || walk.recovery_status.is_some()
+            || !db.open_commit_batches(session_id)?.is_empty()
+        {
+            return Ok(None);
+        }
         db.board_claim_next_queued(&walk.id, "council", MAX_COUNCILS)?
     };
     let Some(task) = task else {
@@ -324,19 +271,65 @@ pub fn process_one_queued(state: &AppState, session_id: &str) -> AppResult<Optio
             .ok_or_else(|| AppError::NotFound("proposal not found".into()))?
     };
     let object_id = proposal.object_id.clone();
-    let result = run_claimed_pipeline(state, &walk.id, &repo.path, &repo.id, &task, &proposal)?;
-    Ok(Some(result.with_object(&object_id)))
+    let result = match run_claimed_pipeline(state, &walk.id, &repo.path, &repo.id, &task, &proposal)
+    {
+        Ok(result) => result,
+        Err(error) => {
+            let message = error.to_string();
+            let db = state.db.lock();
+            if db
+                .get_proposal(&proposal.id)?
+                .is_some_and(|p| p.status != "done")
+            {
+                db.board_fail_task(&proposal.id, &message)?;
+            }
+            ApplyResult::failure(&object_id, message)
+        }
+    };
+    Ok(Some(result))
 }
 
-trait WithObject {
-    fn with_object(self, object_id: &str) -> Self;
-}
-
-impl WithObject for ApplyResult {
-    fn with_object(mut self, object_id: &str) -> Self {
-        self.object_id = object_id.to_string();
-        self
+/// Process queued proposals on the background worker and report each completion.
+pub fn drain_queue(
+    state: &AppState,
+    session_id: &str,
+    mut on_result: impl FnMut(ApplyResult),
+) -> AppResult<()> {
+    while let Some(result) = process_one_queued(state, session_id)? {
+        if result.queued {
+            break;
+        }
+        let succeeded = result.success;
+        on_result(result);
+        if !succeeded {
+            let (_, repo) = load_walk_and_repo(state, session_id)?;
+            let clean = state.with_repo_lock(&repo.path, || {
+                let db = state.db.lock();
+                let walk = db
+                    .get_walk(session_id)?
+                    .ok_or_else(|| AppError::NotFound("walk not found".into()))?;
+                let ledger = db.applied_ledger(session_id)?;
+                let locks = db.board_active_lock_paths(session_id)?;
+                drop(db);
+                if let Err(error) = check_workspace(&repo.path, &walk, &ledger, &locks) {
+                    if walk.recovery_status.is_none() {
+                        state.db.lock().set_recovery_status(
+                            session_id,
+                            Some(&format!(
+                                "The queue is waiting for repository recovery. {error}"
+                            )),
+                        )?;
+                    }
+                    return Ok(false);
+                }
+                Ok(true)
+            })?;
+            if !clean {
+                break;
+            }
+        }
     }
+    Ok(())
 }
 
 fn run_claimed_pipeline(
@@ -371,6 +364,14 @@ fn run_claimed_pipeline(
             db.get_walk(walk_id)?
                 .ok_or_else(|| AppError::NotFound("walk not found".into()))?
         };
+        if walk.coding_paused {
+            let db = state.db.lock();
+            db.board_set_task_status(task.id, "queued")?;
+            db.set_proposal_status(&proposal_id, "queued", &now_rfc3339())?;
+            let mut result = fail("The walk is paused".into());
+            result.queued = true;
+            return Ok(result);
+        }
         let walk = match sync_head_if_clean(state, &walk) {
             Ok(w) => w,
             Err(e) => {
@@ -407,6 +408,7 @@ fn run_claimed_pipeline(
         let plan = match deliberate(
             state,
             walk_id,
+            repo_path,
             &walk.seed,
             &proposal_id,
             &title,

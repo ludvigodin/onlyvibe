@@ -163,35 +163,6 @@ impl Database {
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn board_active_councils(&self, walk_id: &str) -> AppResult<i64> {
-        let n = now_ms();
-        Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM board_tasks
-             WHERE walk_id=?1 AND status IN ('claimed','discussing','implementing')
-               AND (lease IS NULL OR lease > ?2)",
-            params![walk_id, n],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// Titles + statuses of queued + in-flight council tasks (HUD / capacity copy).
-    pub fn board_active_task_summaries(&self, walk_id: &str) -> AppResult<Vec<(String, String)>> {
-        let n = now_ms();
-        let mut stmt = self.conn.prepare(
-            "SELECT COALESCE(t.title, p.title), t.status
-             FROM board_tasks t
-             LEFT JOIN code_proposals p ON p.id = t.proposal_id
-             WHERE t.walk_id=?1
-               AND t.status IN ('queued','claimed','discussing','implementing')
-               AND (t.lease IS NULL OR t.lease > ?2 OR t.status='queued')
-             ORDER BY t.id ASC",
-        )?;
-        let rows = stmt.query_map(params![walk_id, n], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
-    }
-
     /// Player collect: move a ready/open task onto the agent queue.
     pub fn board_enqueue_collect(&self, walk_id: &str, proposal_id: &str) -> AppResult<()> {
         let now = crate::state::now_rfc3339();
@@ -205,9 +176,10 @@ impl Database {
             return Err(AppError::msg(format!("proposal is {status}, not ready")));
         }
         let updated = tx.execute(
-            "UPDATE board_tasks SET status='queued', owner=NULL, lease=NULL
+            "UPDATE board_tasks SET status='queued', owner=NULL, lease=NULL,
+                ts=MAX(?3, COALESCE((SELECT MAX(ts)+1 FROM board_tasks WHERE walk_id=?2 AND status='queued'), ?3))
              WHERE proposal_id=?1 AND walk_id=?2 AND status IN ('open','queued')",
-            params![proposal_id, walk_id],
+            params![proposal_id, walk_id, now_ms()],
         )?;
         if updated == 0 {
             return Err(AppError::msg("no open board task for proposal"));
@@ -267,7 +239,7 @@ impl Database {
         let next: Option<(i64, String)> = tx
             .query_row(
                 "SELECT id, proposal_id FROM board_tasks
-                 WHERE walk_id=?1 AND status='queued' ORDER BY id ASC LIMIT 1",
+                 WHERE walk_id=?1 AND status='queued' ORDER BY ts, id LIMIT 1",
                 params![walk_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

@@ -213,17 +213,21 @@ function activeAgentWork(objects: WorldObject[]): CodeProposalObject[] {
 
 function ActiveAgentsStrip({ items }: { items: CodeProposalObject[] }) {
   if (!items.length) return null;
-  const running = items.filter((o) => o.status !== "queued").length;
-  const waiting = items.filter((o) => o.status === "queued").length;
+  const waiting = items.filter(
+    (o) => o.status === "queued" || o.status === "applying",
+  ).length;
+  const running = items.length - waiting;
   return (
     <section className="hud-agents" aria-label="Agents currently working">
       <div className="hud-agents-title">
-        Agents {running}/2
+        {running > 0 ? "Agents working" : "Agent queue"}
         {waiting > 0 ? ` · ${waiting} queued` : ""}
       </div>
       {items.map((o) => (
         <div key={o.id} className={`hud-agents-row status-${o.status}`}>
-          <span className="hud-agents-phase">{o.status}</span>
+          <span className="hud-agents-phase">
+            {o.status === "applying" ? "queuing" : o.status}
+          </span>
           <span className="hud-agents-name">{o.text}</span>
         </div>
       ))}
