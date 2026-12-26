@@ -191,8 +191,25 @@ fn opencode_run(
     run_opencode(&bin, repo_path, &prompt)
 }
 
+/// Another app can bring OpenCode 2, which upgrades the shared database to a layout that OpenCode 1
+/// cannot open. OpenCode 1 therefore gets a file of its own; logins and settings stay shared.
+/// OpenCode 2 runs through a shared background service, so it keeps the default.
+fn needs_own_database(bin: &Path) -> bool {
+    std::env::var_os("OPENCODE_DB").is_none()
+        && Command::new(bin)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|out| out.stdout.starts_with(b"1."))
+}
+
 fn run_opencode(bin: &Path, repo_path: &str, prompt: &str) -> AppResult<()> {
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    if needs_own_database(bin) {
+        // Relative to OpenCode's own data folder.
+        command.env("OPENCODE_DB", "onlyvibe.db");
+    }
+    let mut child = command
         .args(["run", "--auto", "--format", "json", prompt])
         .current_dir(repo_path)
         .env("NO_COLOR", "1")
@@ -352,6 +369,9 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// Tests that change environment variables take turns.
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[cfg(unix)]
     #[test]
     fn run_opencode_drains_events_and_reports_the_cli_error() {
@@ -380,8 +400,34 @@ exit 1
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn opencode_1_gets_its_own_database() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (version, database) in [("1.19.6", "onlyvibe.db"), ("opencode v2.6.1", "")] {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("opencode-mock");
+            fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit; fi\nprintf '%s' \"$OPENCODE_DB\" > database.txt\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            run_opencode(&bin, dir.path().to_str().unwrap(), "test prompt").unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.path().join("database.txt")).unwrap(),
+                database,
+                "{version}"
+            );
+        }
+    }
+
     #[test]
     fn which_opencode_honors_env_override() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("opencode-mock");
         {
@@ -406,6 +452,7 @@ exit 1
 
     #[test]
     fn which_opencode_well_known_finds_home_install() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let bin = home.path().join(".opencode").join("bin").join("opencode");
         fs::create_dir_all(bin.parent().unwrap()).unwrap();

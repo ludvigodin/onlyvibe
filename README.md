@@ -66,6 +66,7 @@ Optional environment variables:
 - `ONLYVIBE_OPENAI_RECOMMEND_MODEL` — override the recommender model (default `gpt-4o-mini`). Same API key as plan.
 - `ONLYVIBE_CODE_PROVIDER=fixture` — deterministic offline provider for demos and tests (no network, no OpenAI key, no OpenCode).
 - `ONLYVIBE_OPENCODE` — absolute path to the OpenCode binary when it is not on PATH.
+- `OPENCODE_DB` — OpenCode's own setting for its database file. OnlyVibe sets it to `onlyvibe.db` for OpenCode 1.x, so an app that brings OpenCode 2 cannot break your builds. Set it yourself to use another file.
 - `ONLYVIBE_DISABLE_KEYCHAIN` — keep the API key in memory only.
 - `ONLYVIBE_DEV_SIGNING_IDENTITY` — macOS code-signing identity for local `tauri` runs.
 
