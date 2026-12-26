@@ -48,18 +48,22 @@ fn detect_default_commands(root: &Path) -> Vec<Vec<String>> {
         // Prefer npm test when a test script exists; otherwise build if present.
         if let Ok(text) = fs::read_to_string(root.join("package.json")) {
             if text.contains("\"test\"") {
-                return vec![vec![
-                    "npm".into(),
-                    "test".into(),
-                    "--".into(),
-                    "--passWithNoTests".into(),
-                ]];
+                let mut test = vec!["npm".to_string(), "test".into()];
+                // Other runners, such as `node --test`, reject this Jest/Vitest flag.
+                if ["jest", "vitest", "react-scripts"]
+                    .iter()
+                    .any(|runner| text.contains(runner))
+                {
+                    test.extend(["--".into(), "--passWithNoTests".into()]);
+                }
+                return vec![test];
             }
             if text.contains("\"build\"") {
                 return vec![vec!["npm".into(), "run".into(), "build".into()]];
             }
         }
-        return vec![vec!["npm".into(), "test".into()]];
+        // Without either script `npm test` can only fail, so there is nothing to run.
+        return Vec::new();
     }
     if root.join("pyproject.toml").is_file() || root.join("pytest.ini").is_file() {
         return vec![vec!["pytest".into(), "-q".into()]];
@@ -254,6 +258,29 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::coding::council::AgreedPlan;
+
+    #[test]
+    fn npm_fallback_matches_the_project_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        for (package, expected) in [
+            (
+                r#"{"scripts":{"test":"node --test"}}"#,
+                vec![vec!["npm", "test"]],
+            ),
+            (
+                r#"{"scripts":{"test":"vitest run"}}"#,
+                vec![vec!["npm", "test", "--", "--passWithNoTests"]],
+            ),
+            (
+                r#"{"scripts":{"build":"tsc"}}"#,
+                vec![vec!["npm", "run", "build"]],
+            ),
+            (r#"{"name":"app"}"#, vec![]),
+        ] {
+            fs::write(dir.path().join("package.json"), package).unwrap();
+            assert_eq!(detect_default_commands(dir.path()), expected, "{package}");
+        }
+    }
 
     #[test]
     fn detects_cargo_and_respects_plan_verify() {

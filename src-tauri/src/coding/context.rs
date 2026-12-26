@@ -13,6 +13,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const MAX_FILE_BYTES: usize = 32 * 1024;
+/// Generated lockfiles are only hashed and committed, never sent, so they may be much larger.
+const MAX_LOCKFILE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 96 * 1024;
 /// Relevant source files included in recommender / context snapshots (focused, not a dump).
 pub const MAX_CONTEXT_FILES: usize = 5;
@@ -279,7 +281,7 @@ pub fn format_walk_memory_section(ctx: &CodeContext) -> String {
     out
 }
 
-const ALLOWED_EXTENSIONS: &[&str] = &[
+pub const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "swift", "c", "cc",
     "cpp", "h", "hpp", "cs", "rb", "php", "css", "scss", "html", "vue", "svelte", "md", "txt",
 ];
@@ -347,6 +349,22 @@ const MANIFEST_NAMES: &[&str] = &[
     "go.mod",
 ];
 
+/// Project setup files a plan may create or edit, with the lockfiles their tools generate.
+const SETUP_FILES: &[(&str, &[&str])] = &[
+    (
+        "package.json",
+        &[
+            "package-lock.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+            "bun.lock",
+        ],
+    ),
+    ("Cargo.toml", &["Cargo.lock"]),
+    ("pyproject.toml", &["poetry.lock", "uv.lock"]),
+    ("go.mod", &["go.sum"]),
+];
+
 /// Shared directory / name safety used by both source allowlist and manifest detection.
 fn path_components_safe(path: &str) -> bool {
     if git::validate_rel_path(path).is_err() {
@@ -384,12 +402,103 @@ pub fn is_path_allowed(path: &str) -> bool {
     }
 }
 
+fn setup_file(path: &str) -> Option<&'static (&'static str, &'static [&'static str])> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    SETUP_FILES.iter().find(|(setup, _)| *setup == name)
+}
+
+/// What a plan may create or edit: the source allowlist plus project setup files. Setup files
+/// stay out of [`is_path_allowed`], so their full contents are still never sent to OpenAI.
+pub fn is_plan_path_allowed(path: &str) -> bool {
+    is_path_allowed(path) || (path_components_safe(path) && setup_file(path).is_some())
+}
+
+/// The file types from [`is_plan_path_allowed`], worded for prompts.
+pub fn new_file_rule() -> String {
+    format!(
+        "end in one of: {}; or be a setup file named {}",
+        ALLOWED_EXTENSIONS.join(", "),
+        SETUP_FILES
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// `paths` plus the lockfiles that running the project may rewrite. In a workspace the lockfile
+/// can sit in any folder above the setup file.
+pub fn with_lockfiles(paths: &[String]) -> Vec<String> {
+    let mut out = paths.to_vec();
+    for path in paths {
+        let Some((_, lockfiles)) = setup_file(path) else {
+            continue;
+        };
+        for dir in Path::new(path).ancestors().skip(1) {
+            for lockfile in *lockfiles {
+                let lockfile = dir.join(lockfile).to_string_lossy().replace('\\', "/");
+                if !out.contains(&lockfile) {
+                    out.push(lockfile);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Read a file OnlyVibe owns in order to hash it.
+pub fn read_owned_file(root: &Path, rel: &str) -> AppResult<Vec<u8>> {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let is_lockfile = SETUP_FILES.iter().any(|(_, locks)| locks.contains(&name));
+    let limit = if is_lockfile {
+        MAX_LOCKFILE_BYTES
+    } else {
+        MAX_FILE_BYTES * 2
+    };
+    read_regular_file(root, rel, limit)
+}
+
+/// Tracked files a plan may edit.
 pub fn allowlisted_tracked_paths(root: &Path) -> AppResult<HashSet<String>> {
     Ok(git::ls_files_stage(root, None)?
         .into_iter()
-        .filter(|e| e.mode == "100644" && e.stage == "0" && is_path_allowed(&e.path))
+        .filter(|e| e.mode == "100644" && e.stage == "0" && is_plan_path_allowed(&e.path))
         .map(|e| e.path)
         .collect())
+}
+
+/// Whether a plan may create `rel`: an allowlisted path where nothing exists yet, below real
+/// directories only, that Git will report and store byte-for-byte.
+pub fn check_new_file(root: &Path, rel: &str) -> AppResult<()> {
+    let reject = |why: &str| Err(AppError::msg(format!("{rel} {why}")));
+    if !is_plan_path_allowed(rel) {
+        return reject("is not an allowed source, text, or setup path");
+    }
+    let mut target = root
+        .canonicalize()
+        .map_err(|e| AppError::UnsafeGitState(format!("cannot resolve repository root: {e}")))?;
+    target.extend(rel.split('/'));
+    if fs::symlink_metadata(&target).is_ok() {
+        return reject("already exists but is not an editable tracked file");
+    }
+    // The deepest existing ancestor must be a real directory spelled exactly like the plan: this
+    // rules out symlinks, files used as directories, and case variants on macOS and Windows.
+    let parent = target
+        .ancestors()
+        .skip(1)
+        .find_map(|dir| fs::symlink_metadata(dir).ok().map(|meta| (dir, meta)));
+    if !parent.is_some_and(|(dir, meta)| {
+        meta.is_dir() && dir.canonicalize().is_ok_and(|real| real == dir)
+    }) {
+        return reject("is not inside a regular repository folder");
+    }
+    if git::is_ignored(root, rel)? {
+        return reject("is ignored by Git, so it could not be committed");
+    }
+    if !git::paths_with_conversion_attrs(root, &[rel.to_string()])?.is_empty() {
+        return reject("uses Git filters or content conversion, which are not supported");
+    }
+    Ok(())
 }
 
 /// Manifest / README path that may be summarized (extension may be json/toml/mod).
@@ -1438,5 +1547,73 @@ tokio = { version = "1" }
         assert!(section.contains("Failed verify"));
         assert!(section.contains("cargo test failed"));
         assert!(section.contains("next-step adjacent"));
+    }
+
+    #[test]
+    fn new_files_need_a_free_allowed_path_in_a_real_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init"]);
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/taken.rs"), "x\n").unwrap();
+        fs::write(root.join(".gitignore"), "*.txt\n").unwrap();
+        fs::write(root.join(".gitattributes"), "*.css filter=lfs\n").unwrap();
+        for path in ["main.py", "src/new.rs", "app/[id]/page.tsx", "api/go.mod"] {
+            check_new_file(root, path).unwrap();
+        }
+        let mut cases = vec![
+            ("src/taken.rs", "already exists"),
+            ("src/taken.rs/new.rs", "regular repository folder"),
+            ("notes.txt", "ignored by Git"),
+            ("site.css", "Git filters"),
+            (".env", "not an allowed"),
+            ("../new.rs", "not an allowed"),
+            ("tsconfig.json", "not an allowed"),
+            ("Cargo.lock", "not an allowed"),
+            ("node_modules/x.js", "not an allowed"),
+            ("node_modules/x/package.json", "not an allowed"),
+        ];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("src"), root.join("link")).unwrap();
+            cases.push(("link/new.rs", "regular repository folder"));
+        }
+        // On a case-insensitive disk this names the existing `src` folder.
+        if root.join("SRC").exists() {
+            cases.push(("SRC/new.rs", "regular repository folder"));
+        }
+        for (path, reason) in cases {
+            let err = check_new_file(root, path).unwrap_err().to_string();
+            assert!(err.contains(reason), "{path}: {err}");
+        }
+    }
+
+    #[test]
+    fn setup_files_own_lockfiles_up_to_the_root() {
+        let owned = with_lockfiles(&["crates/app/Cargo.toml".into(), "src/a.rs".into()]);
+        assert_eq!(
+            owned,
+            [
+                "crates/app/Cargo.toml",
+                "src/a.rs",
+                "crates/app/Cargo.lock",
+                "crates/Cargo.lock",
+                "Cargo.lock"
+            ]
+        );
+        assert_eq!(with_lockfiles(&["src/a.rs".into()]), ["src/a.rs"]);
+    }
+
+    #[test]
+    fn only_lockfiles_may_exceed_the_source_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = vec![b'x'; MAX_FILE_BYTES * 3];
+        fs::write(dir.path().join("package-lock.json"), &big).unwrap();
+        fs::write(dir.path().join("big.js"), &big).unwrap();
+        assert_eq!(
+            read_owned_file(dir.path(), "package-lock.json").unwrap(),
+            big
+        );
+        assert!(read_owned_file(dir.path(), "big.js").is_err());
     }
 }

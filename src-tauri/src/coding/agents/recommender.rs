@@ -62,7 +62,7 @@ pub fn filter_likely_paths(
     let mut seen = HashSet::new();
     for p in raw {
         let path = clean(p, 240);
-        if path.is_empty() || !context::is_path_allowed(&path) {
+        if path.is_empty() || !context::is_plan_path_allowed(&path) {
             continue;
         }
         let exists =
@@ -323,8 +323,10 @@ fn openai_recommendations(
     let mut user = format!(
         "Starting intention:\n{}\n\nPropose at most {} independent build recommendations for this repository. \
          Each recommendation needs: title, summary, why (why this task now), likely_paths[] \
-         (existing tracked text or source files to edit in place), and effort (\"S\" or \"M\"). \
-         Recommend changes that can be completed without creating files or generating binary assets. \
+         (existing tracked text or source files the task would edit; [] when it only adds files), and effort (\"S\" or \"M\"). \
+         A task may create new files: name them in the summary, not in likely_paths. \
+         Each new file must {}. Never recommend binary assets, dotfiles, or other config files. \
+         When the repository has little or no source yet, prefer tasks that add the first working files toward the starting intention. \
          Do NOT include file contents or patches.\n\
          Ground tasks in the briefing below (tree, manifests, Signals, recent commits, focused excerpts). \
          Prefer signal-backed work first: TODOs/FIXMEs, incomplete stubs, thin/missing tests near seed code, \
@@ -334,8 +336,10 @@ fn openai_recommendations(
          Diversity: when proposing multiple recommendations, cover different areas when the repo supports it \
          (UI/feature, tests, cleanup/refactor, docs, infra — only if relevant). Prefer different likely_paths \
          directory prefixes across the batch.\n\
-         Prefer real paths from the briefing; never invent paths.\n",
-        ctx.seed, want
+         In likely_paths use only real paths from the briefing; never invent them.\n",
+        ctx.seed,
+        want,
+        context::new_file_rule()
     );
 
     if !ctx.tree.trim().is_empty() {

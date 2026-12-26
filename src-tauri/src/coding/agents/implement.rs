@@ -48,7 +48,7 @@ pub fn write_changes(
     }
 }
 
-/// Snapshot dirty in-place mods that are covered by locks.
+/// Snapshot in-place edits and new files, all of which must be covered by locks.
 pub fn snapshot_dirty(
     repo_path: &str,
     allowed_paths: &HashSet<String>,
@@ -56,7 +56,7 @@ pub fn snapshot_dirty(
     let root = Path::new(repo_path);
     let mut path_hashes = BTreeMap::new();
     for entry in git::status_entries(root)? {
-        if !entry.is_in_place_modification() {
+        if !entry.is_ownable() {
             return Err(AppError::UnsafeGitState(format!(
                 "implement left unexpected change: {} ({}{})",
                 entry.path, entry.x, entry.y
@@ -68,7 +68,7 @@ pub fn snapshot_dirty(
                 entry.path
             )));
         }
-        let bytes = context::read_regular_file(root, &entry.path, context::MAX_FILE_BYTES * 2)?;
+        let bytes = context::read_owned_file(root, &entry.path)?;
         path_hashes.insert(entry.path, git::sha256_hex(&bytes));
     }
     if path_hashes.is_empty() {
@@ -163,7 +163,9 @@ fn opencode_run(
     let bin = which_opencode().ok_or_else(|| AppError::msg("needs_opencode"))?;
     let mut prompt = format!(
         "OnlyVibe implementer. Seed: {seed}\nTask: {title}\nAgreed plan JSON:\n{}\n\
-         Edit only these existing files: {:?}. Keep changes small. Do not run destructive git commands.",
+         Edit only these files, creating the ones that do not exist yet: {:?}. \
+         Do not create, rename, or delete anything else. Keep changes small. \
+         Do not run destructive git commands.",
         serde_json::to_string(plan).unwrap_or_default(),
         plan.paths
     );

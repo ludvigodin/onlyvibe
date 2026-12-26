@@ -92,16 +92,31 @@ fn format_task_brief(
     brief
 }
 
-fn plan_schema_blurb() -> &'static str {
-    "Respond JSON only with:\n\
-     - message: short board note\n\
-     - goal, steps[], paths[] (non-empty paths to existing tracked source or text files)\n\
-     Complete the work with edits to those existing files only. Do not plan to create files or binary assets.\n\
-     - verify[][] optional argv-only commands to prove the project works \
-     (e.g. [[\"cargo\",\"test\"]], [[\"npm\",\"test\"]], [[\"pytest\",\"-q\"]]). \
-     Prefer real project checks over nothing. No shell metacharacters.\n\
-     - commit (bool): true to create a local Git commit after verify (usual); \
-     false only when edits should stay uncommitted for a follow-up task."
+/// What `paths[]` may contain; mirrors [`validate_plan`] so models get it right the first time.
+fn path_rules() -> String {
+    format!(
+        "paths[] lists every file the work will touch: editable tracked files from the task, plus any new files to create. \
+         A new file must be named explicitly, must not exist yet, and must {}. \
+         When creating a setup file, also plan the source files its checks need. \
+         Never list lockfiles; the ones project tools generate are committed automatically. \
+         Dotfiles, other config files, binary assets, renames, and deletions are not possible.",
+        context::new_file_rule()
+    )
+}
+
+fn plan_schema_blurb() -> String {
+    format!(
+        "Respond JSON only with:\n\
+         - message: short board note\n\
+         - goal, steps[], paths[] (non-empty)\n\
+         {} Prefer editing existing files; create one only when the task needs it.\n\
+         - verify[][] optional argv-only commands to prove the project works \
+         (e.g. [[\"cargo\",\"test\"]], [[\"npm\",\"test\"]], [[\"pytest\",\"-q\"]]). \
+         Prefer real project checks over nothing. No shell metacharacters.\n\
+         - commit (bool): true to create a local Git commit after verify (usual); \
+         false only when edits should stay uncommitted for a follow-up task.",
+        path_rules()
+    )
 }
 
 /// Fast council: one planner LLM call, optional critic tweak, then lock the plan.
@@ -128,16 +143,27 @@ pub fn deliberate(
         )?;
     }
 
-    if llm::fixture_agents() {
-        return fixture_council(state, walk_id, proposal_id, title);
-    }
-
-    let tracked = context::allowlisted_tracked_paths(Path::new(repo_path))?;
+    let root = Path::new(repo_path);
+    let mut tracked = context::allowlisted_tracked_paths(root)?;
     if tracked.is_empty() {
         return Err(AppError::msg(
             "This repository has no editable tracked source or text files",
         ));
     }
+    // Files an earlier plan created but left uncommitted are OnlyVibe's to edit too.
+    tracked.extend(
+        state
+            .db
+            .lock()
+            .applied_ledger(walk_id)?
+            .into_keys()
+            .filter(|path| context::is_plan_path_allowed(path)),
+    );
+
+    if llm::fixture_agents() {
+        return fixture_council(state, walk_id, root, &tracked, proposal_id, title);
+    }
+
     let tree = context::format_path_tree(&tracked.iter().cloned().collect::<Vec<_>>());
     task.push_str(&format!("\nEditable tracked files:\n{tree}"));
     let key = state
@@ -145,7 +171,7 @@ pub fn deliberate(
         .ok_or_else(|| AppError::msg("OpenAI API key required for council"))?;
 
     let (planner_msg, draft) =
-        plan_with_retry(state, &key, walk_id, seed, &task, effort, &tracked)?;
+        plan_with_retry(state, &key, walk_id, root, seed, &task, effort, &tracked)?;
     {
         let db = state.db.lock();
         let note = if planner_msg.trim().is_empty() {
@@ -156,7 +182,7 @@ pub fn deliberate(
         db.board_post(walk_id, "planner", "plan", &note)?;
     }
 
-    let plan = critic_pass(state, &key, walk_id, seed, &task, &draft, &tracked)?;
+    let plan = critic_pass(state, &key, walk_id, root, seed, &task, &draft, &tracked)?;
     finalize_plan(state, walk_id, proposal_id, "critic", plan)
 }
 
@@ -164,13 +190,14 @@ fn plan_with_retry(
     state: &AppState,
     key: &str,
     walk_id: &str,
+    root: &Path,
     seed: &str,
     task: &str,
     effort: &str,
     tracked: &HashSet<String>,
 ) -> AppResult<(String, AgreedPlan)> {
     let (msg, draft) = call_planner(state, key, walk_id, seed, task, effort, None)?;
-    match validate_plan(draft, tracked) {
+    match validate_plan(draft, root, tracked) {
         Ok(plan) => Ok((msg, plan)),
         Err(first_err) => {
             let (msg2, retry) = call_planner(
@@ -182,7 +209,7 @@ fn plan_with_retry(
                 effort,
                 Some(&first_err.to_string()),
             )?;
-            let plan = validate_plan(retry, tracked).map_err(|e| {
+            let plan = validate_plan(retry, root, tracked).map_err(|e| {
                 AppError::msg(format!(
                     "planner returned invalid paths after retry: {e} (first: {first_err})"
                 ))
@@ -247,6 +274,7 @@ fn critic_pass(
     state: &AppState,
     key: &str,
     walk_id: &str,
+    root: &Path,
     seed: &str,
     task: &str,
     draft: &AgreedPlan,
@@ -266,14 +294,16 @@ fn critic_pass(
          You are the critic. Accept the plan or return a revised plan JSON. Respond JSON only:\n\
          - message: short board note\n\
          - accept: true to keep the draft as-is\n\
-         - plan: optional revised AgreedPlan (goal, steps, paths, verify, commit) when accept=false",
-        inbox.join("\n")
+         - plan: optional revised AgreedPlan (goal, steps, paths, verify, commit) when accept=false\n\
+         {}",
+        inbox.join("\n"),
+        path_rules()
     );
     let content = llm::chat_json(
         key,
         llm::ModelTier::Plan,
         "You are an OnlyVibe critic. Approve a sound plan or tighten paths/verify/commit. \
-         Keep paths non-empty and limit changes to the editable tracked source or text files. \
+         Keep paths non-empty and drop new files the task does not need. \
          Never invent secrets.",
         &user,
     )?;
@@ -297,7 +327,7 @@ fn critic_pass(
         return Ok(draft.clone());
     }
     let revised = reply.plan.unwrap();
-    match validate_plan(revised, tracked) {
+    match validate_plan(revised, root, tracked) {
         Ok(plan) => Ok(plan),
         Err(e) => {
             let db = state.db.lock();
@@ -312,12 +342,15 @@ fn critic_pass(
     }
 }
 
-fn validate_plan(plan: AgreedPlan, tracked: &HashSet<String>) -> AppResult<AgreedPlan> {
+/// Every path must be an editable tracked file or a file the plan may create.
+fn validate_plan(
+    plan: AgreedPlan,
+    root: &Path,
+    tracked: &HashSet<String>,
+) -> AppResult<AgreedPlan> {
     let plan = normalize_plan(plan)?;
-    if let Some(path) = plan.paths.iter().find(|path| !tracked.contains(*path)) {
-        return Err(AppError::msg(format!(
-            "{path} is not an editable tracked source or text file. Choose an existing path from the repository tree."
-        )));
+    for path in plan.paths.iter().filter(|path| !tracked.contains(*path)) {
+        context::check_new_file(root, path)?;
     }
     Ok(plan)
 }
@@ -325,6 +358,8 @@ fn validate_plan(plan: AgreedPlan, tracked: &HashSet<String>) -> AppResult<Agree
 fn fixture_council(
     state: &AppState,
     walk_id: &str,
+    root: &Path,
+    tracked: &HashSet<String>,
     proposal_id: &str,
     title: &str,
 ) -> AppResult<AgreedPlan> {
@@ -339,6 +374,7 @@ fn fixture_council(
         commit: true,
     };
     drop(db);
+    let plan = validate_plan(plan, root, tracked)?;
     finalize_plan(state, walk_id, proposal_id, "critic", plan)
 }
 
@@ -395,7 +431,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plans_can_only_edit_approved_tracked_paths() {
+    fn plans_edit_tracked_paths_or_create_allowed_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::git::run_git_bytes(Some(root), &["init"]).unwrap();
+        std::fs::write(root.join("idea.txt"), "a notes app\n").unwrap();
+        std::fs::write(root.join("untracked.txt"), "someone else's\n").unwrap();
         let tracked = HashSet::from(["idea.txt".to_string()]);
         let plan = AgreedPlan {
             goal: "Draft the navigation wireframe".into(),
@@ -404,14 +445,23 @@ mod tests {
             verify: vec![],
             commit: false,
         };
+        let with = |path: &str| {
+            let mut plan = plan.clone();
+            plan.paths.push(path.into());
+            validate_plan(plan, root, &tracked)
+        };
         assert_eq!(
-            validate_plan(plan.clone(), &tracked).unwrap().paths,
-            ["idea.txt"]
+            with("./docs/new-notes.txt").unwrap().paths,
+            ["idea.txt", "docs/new-notes.txt"]
         );
-        for path in ["docs/new-notes.txt", "designs/wireframes.sketch"] {
-            let mut unsupported = plan.clone();
-            unsupported.paths.push(path.into());
-            let error = validate_plan(unsupported, &tracked).unwrap_err();
+        assert!(with("package.json").is_ok());
+        for path in [
+            "designs/wireframes.sketch",
+            "untracked.txt",
+            ".env",
+            "package-lock.json",
+        ] {
+            let error = with(path).unwrap_err();
             assert!(error.to_string().contains(path), "{error}");
         }
     }

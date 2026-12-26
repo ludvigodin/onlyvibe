@@ -262,8 +262,8 @@ export function StartScreen() {
             <h1>What do you want to build?</h1>
             <p className="lede">
               This folder is empty, so OnlyVibe will create{" "}
-              <code>idea.txt</code>, make the first Git commit, then you can
-              walk to grow it.
+              <code>idea.txt</code> and a <code>.gitignore</code>, make the
+              first Git commit, then you can walk to grow it.
             </p>
 
             <div className="project-card">
@@ -299,7 +299,7 @@ export function StartScreen() {
                 disabled={busy || !canBootstrap}
                 onClick={() => void onBootstrap()}
               >
-                Create starter file
+                Create starter files
               </button>
             </div>
           </section>
@@ -511,8 +511,8 @@ export function StartScreen() {
               <span>
                 <strong>Apply swallowed proposals</strong>
                 <em>
-                  OnlyVibe can apply a proposal to your files after you swallow
-                  it.
+                  After you swallow a proposal, OnlyVibe can edit your files,
+                  create new ones, and run your project&apos;s checks.
                 </em>
               </span>
             </label>

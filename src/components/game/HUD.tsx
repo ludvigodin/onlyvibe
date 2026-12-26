@@ -142,8 +142,8 @@ function FailedCollectPanel({
         <p className="hud-recover-reason">{proposal.failReason}</p>
       )}
       <p className="hud-recover-hint">
-        Agents may have left edits in the repo. Discard restores only the locked
-        plan paths, then retry lets you walk in again.
+        Agents may have left edits in the repo. Discard restores the files in
+        the plan and deletes any new ones, then retry lets you walk in again.
       </p>
       <div className="hud-recover-actions">
         <button type="button" disabled={mutating} onClick={onDiscard}>

@@ -296,10 +296,24 @@ impl StatusEntry {
         )
     }
 
-    /// In-place content change vs HEAD (`" M"`, `"M "`, or `"MM"`). Renames, deletes,
-    /// untracked paths, and type changes are not included — those are never OnlyVibe-owned.
+    /// In-place content change vs HEAD (`" M"`, `"M "`, or `"MM"`).
     pub fn is_in_place_modification(&self) -> bool {
         self.orig_path.is_none() && matches!((self.x, self.y), (' ', 'M') | ('M', ' ') | ('M', 'M'))
+    }
+
+    /// File that HEAD does not have: untracked (`"??"`), intent-to-add (`" A"`, left behind when a
+    /// commit fails), or staged (`"A "`, `"AM"`).
+    pub fn is_new_file(&self) -> bool {
+        self.orig_path.is_none()
+            && matches!(
+                (self.x, self.y),
+                ('?', '?') | (' ', 'A') | ('A', ' ') | ('A', 'M')
+            )
+    }
+
+    /// The only changes OnlyVibe can own. Renames, deletes, and type changes never are.
+    pub fn is_ownable(&self) -> bool {
+        self.is_in_place_modification() || self.is_new_file()
     }
 }
 
@@ -498,6 +512,17 @@ pub fn paths_with_conversion_attrs(root: &Path, paths: &[String]) -> AppResult<V
     Ok(hits.into_iter().collect())
 }
 
+/// Whether ignore rules would hide an untracked file at `rel` from `git status`.
+pub fn is_ignored(root: &Path, rel: &str) -> AppResult<bool> {
+    let args = ["check-ignore", "-q", "--", rel];
+    let output = run_git_output(Some(root), &args)?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(git_failure(&args, &output)),
+    }
+}
+
 /// Verified identity of a coding checkout.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -611,6 +636,26 @@ pub fn inspect_coding_repository(path: &Path) -> AppResult<CodingRepoInfo> {
 
 /// Starter file written by explicit empty-folder bootstrap (allowlisted for coding context).
 pub const BOOTSTRAP_IDEA_FILE: &str = "idea.txt";
+/// Keeps installs and build output out of `git status`, where unplanned files block a commit.
+pub const BOOTSTRAP_GITIGNORE: &str = "\
+# Dependencies and build output
+node_modules/
+target/
+dist/
+build/
+coverage/
+.venv/
+venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+
+# Local files
+.env
+.env.*
+.DS_Store
+*.log
+";
 
 /// Result of classifying a path before enrollment or bootstrap.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -767,7 +812,8 @@ fn bootstrap_preflight(root: &Path) -> AppResult<()> {
     Ok(())
 }
 
-/// Explicit empty-folder bootstrap: write `idea.txt`, `git init` only when needed, initial commit.
+/// Explicit empty-folder bootstrap: write `idea.txt` and `.gitignore`, `git init` only when
+/// needed, initial commit.
 /// Never called from enrollment. Returns the same identity as a successful inspect.
 pub fn bootstrap_coding_repository(path: &Path, description: &str) -> AppResult<CodingRepoInfo> {
     let description = description.trim();
@@ -804,8 +850,13 @@ pub fn bootstrap_coding_repository(path: &Path, description: &str) -> AppResult<
     }
     fs::write(&idea_path, body.as_bytes())
         .map_err(|e| AppError::msg(format!("cannot write {BOOTSTRAP_IDEA_FILE}: {e}")))?;
+    fs::write(canonical.join(".gitignore"), BOOTSTRAP_GITIGNORE)
+        .map_err(|e| AppError::msg(format!("cannot write .gitignore: {e}")))?;
 
-    run_git_bytes(Some(&canonical), &["add", "--", BOOTSTRAP_IDEA_FILE])?;
+    run_git_bytes(
+        Some(&canonical),
+        &["add", "--", BOOTSTRAP_IDEA_FILE, ".gitignore"],
+    )?;
     run_git_bytes(Some(&canonical), &["commit", "-m", "Initial commit"])?;
     // Clear racy-git false dirties right after the first commit.
     let _ = run_git_output(Some(&canonical), &["update-index", "--refresh"]);
@@ -814,6 +865,7 @@ pub fn bootstrap_coding_repository(path: &Path, description: &str) -> AppResult<
 }
 
 /// Commit exactly `paths` (literal pathspecs, `--only`) with a batch trailer. Returns new HEAD.
+/// New files are registered with intent-to-add first, because `--only` rejects untracked paths.
 pub fn commit_owned_paths(
     repo: &Path,
     message: &str,
@@ -826,6 +878,21 @@ pub fn commit_owned_paths(
     for p in paths {
         validate_rel_path(p)?;
     }
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let tracked: BTreeSet<String> = ls_files_stage(repo, Some(&refs))?
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    let untracked: Vec<&str> = refs
+        .iter()
+        .copied()
+        .filter(|p| !tracked.contains(*p))
+        .collect();
+    if !untracked.is_empty() {
+        let mut add = vec!["--literal-pathspecs", "add", "--intent-to-add", "--"];
+        add.extend(untracked);
+        run_git_bytes(Some(repo), &add)?;
+    }
     let mut args: Vec<&str> = vec![
         "--literal-pathspecs",
         "commit",
@@ -836,7 +903,7 @@ pub fn commit_owned_paths(
         batch_trailer,
         "--",
     ];
-    args.extend(paths.iter().map(String::as_str));
+    args.extend(refs);
     run_git_bytes(Some(repo), &args)?;
     head_commit(repo)
 }
@@ -855,8 +922,8 @@ pub fn blob_sha256(repo: &Path, rev: &str, path: &str) -> AppResult<String> {
 }
 
 /// Verify a freshly created source commit: exactly one parent == `expected_parent`; changed paths
-/// (NUL-delimited `diff-tree`, modifications only) == `expected_paths`; committed blob content
-/// hashes == `expected_path_to_hash`.
+/// (NUL-delimited `diff-tree`, modifications and additions only) == `expected_paths`; committed
+/// blob content hashes == `expected_path_to_hash`.
 pub fn verify_source_commit(
     repo: &Path,
     hash: &str,
@@ -894,9 +961,9 @@ pub fn verify_source_commit(
         let path = toks
             .next()
             .ok_or_else(|| AppError::ActionFailed("truncated diff-tree output".into()))?;
-        if status != b"M" {
+        if status != b"M" && status != b"A" {
             return fail(format!(
-                "commit contains a non-modification change ({})",
+                "commit contains an unsupported change ({})",
                 String::from_utf8_lossy(status)
             ));
         }
@@ -1068,6 +1135,31 @@ mod tests {
         assert!(
             verify_source_commit(&repo, &hash, &parent, &["a.rs".to_string()], &wrong).is_err()
         );
+    }
+
+    #[test]
+    fn source_commit_adds_new_files_but_never_deletes() {
+        let (_tmp, repo) = init_repo();
+        let parent = head_commit(&repo).unwrap();
+        // Brackets must stay literal: as a glob, `[id].tsx` would also match `i.tsx`.
+        let owned = ["README.md".to_string(), "[id].tsx".to_string()];
+        for path in owned.iter().map(String::as_str).chain(["i.tsx"]) {
+            fs::write(repo.join(path), "new\n").unwrap();
+        }
+        let hash =
+            commit_owned_paths(&repo, "onlyvibe: test", "OnlyVibe-Batch: 1", &owned).unwrap();
+        let hashes: BTreeMap<_, _> = owned
+            .iter()
+            .map(|p| (p.clone(), sha256_hex(b"new\n")))
+            .collect();
+        verify_source_commit(&repo, &hash, &parent, &owned, &hashes).unwrap();
+        assert_eq!(git_ok(&repo, &["status", "--porcelain"]), "?? i.tsx");
+
+        git_ok(&repo, &["rm", "-q", "README.md"]);
+        git_ok(&repo, &["commit", "-m", "delete"]);
+        let deletion = head_commit(&repo).unwrap();
+        let err = verify_source_commit(&repo, &deletion, &hash, &owned[..1], &hashes).unwrap_err();
+        assert!(err.to_string().contains("unsupported change"), "{err}");
     }
 
     #[test]

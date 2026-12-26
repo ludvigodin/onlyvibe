@@ -68,7 +68,7 @@ fn path_covered_by_locks(path: &str, locks: &HashSet<String>) -> bool {
 }
 
 /// Revalidate checkout identity and ownership before generation, collect, and commit.
-/// Dirty in-place mods must be on the ledger or covered by active board locks.
+/// In-place edits and new files must be on the ledger or covered by active board locks.
 pub fn check_workspace(
     repo_path: &str,
     walk: &WalkRow,
@@ -108,7 +108,7 @@ pub fn check_workspace(
     let mut dirty_paths = HashSet::new();
     for entry in git::status_entries(root)? {
         let owned = ledger.contains_key(&entry.path) || path_covered_by_locks(&entry.path, locks);
-        if !entry.is_in_place_modification() || !owned {
+        if !entry.is_ownable() || !owned {
             return Err(AppError::UnsafeGitState(format!(
                 "unexpected change outside OnlyVibe: {} ({}{})",
                 entry.path, entry.x, entry.y
@@ -117,7 +117,7 @@ pub fn check_workspace(
         dirty_paths.insert(entry.path);
     }
     for (path, expected_hash) in ledger {
-        let bytes = context::read_regular_file(root, path, context::MAX_FILE_BYTES * 2)?;
+        let bytes = context::read_owned_file(root, path)?;
         if &git::sha256_hex(&bytes) != expected_hash {
             return Err(AppError::UnsafeGitState(format!(
                 "{path} was modified outside OnlyVibe"

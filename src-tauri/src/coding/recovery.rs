@@ -1,7 +1,7 @@
 //! Recover from failed collect: retry the proposal orb or discard agent-edited paths.
 
 use super::council::AgreedPlan;
-use super::{check_workspace, load_walk_and_repo, reconcile_walk};
+use super::{check_workspace, context, load_walk_and_repo, reconcile_walk};
 use crate::error::{AppError, AppResult};
 use crate::git;
 use crate::state::AppState;
@@ -42,14 +42,15 @@ fn parse_plan_paths(raw: &str) -> AppResult<HashSet<String>> {
     if plan.paths.is_empty() {
         return Err(AppError::msg("agreed plan has no paths"));
     }
-    let mut paths = HashSet::new();
-    for p in plan.paths {
-        paths.insert(crate::persistence::Database::normalize_lock_path(&p)?);
-    }
-    Ok(paths)
+    let paths = plan
+        .paths
+        .iter()
+        .map(|p| crate::persistence::Database::normalize_lock_path(p))
+        .collect::<AppResult<Vec<_>>>()?;
+    Ok(context::with_lockfiles(&paths).into_iter().collect())
 }
 
-/// Path-scoped `git restore` / removal of untracked files under the plan paths only.
+/// Path-scoped `git restore` / removal of new files under the plan paths only.
 pub fn restore_scoped_paths(repo_path: &str, scopes: &HashSet<String>) -> AppResult<Vec<String>> {
     if scopes.is_empty() {
         return Ok(Vec::new());
@@ -60,12 +61,27 @@ pub fn restore_scoped_paths(repo_path: &str, scopes: &HashSet<String>) -> AppRes
         if !path_scoped(&entry.path, scopes) {
             continue;
         }
-        if entry.x == '?' && entry.y == '?' {
+        if entry.is_new_file() {
+            if entry.x != '?' {
+                // Staged, or left as intent-to-add by a commit that failed.
+                git::run_git_bytes(
+                    Some(root),
+                    &[
+                        "--literal-pathspecs",
+                        "rm",
+                        "--cached",
+                        "-f",
+                        "-q",
+                        "--",
+                        &entry.path,
+                    ],
+                )?;
+            }
             let full = root.join(&entry.path);
-            if full.is_file() {
-                fs::remove_file(&full)?;
-            } else if full.is_dir() {
+            if full.is_dir() {
                 fs::remove_dir_all(&full)?;
+            } else {
+                fs::remove_file(&full)?;
             }
             restored.push(entry.path);
             continue;
@@ -209,7 +225,7 @@ pub fn discard_failed_edits(
     let message = if restored.is_empty() {
         "No dirty paths under the failed plan (workspace clean)".to_string()
     } else {
-        format!("Restored {} path(s) from HEAD", restored.len())
+        format!("Discarded agent changes to {} path(s)", restored.len())
     };
 
     Ok(DiscardFailedResult {

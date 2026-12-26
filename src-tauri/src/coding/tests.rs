@@ -59,8 +59,11 @@ fn init_fixture_repo() -> TempDir {
 }
 
 fn setup() -> Fixture {
+    setup_in(init_fixture_repo())
+}
+
+fn setup_in(repo_dir: TempDir) -> Fixture {
     ensure_fixture_env();
-    let repo_dir = init_fixture_repo();
     let db_dir = tempfile::tempdir().unwrap();
     let mut state = AppState::new(db_dir.path().join("test.db")).unwrap();
     state.keychain_enabled = false;
@@ -602,36 +605,201 @@ fn verify_fail_records_board_fact_and_follow_up() {
     }
 }
 
-fn bootstrap_idea_txt_repo_recommends() {
-    ensure_fixture_env();
+#[test]
+fn empty_folder_walk_creates_files_then_edits_them() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     git(p, &["init", "-b", "main"]);
     git(p, &["config", "user.name", "OnlyVibe Test"]);
     git(p, &["config", "user.email", "test@onlyvibe.local"]);
-    fs::write(p.join("idea.txt"), "build a todo app\n").unwrap();
-    git(p, &["add", "."]);
-    git(p, &["commit", "-m", "init"]);
+    repository::bootstrap_coding_repository(p.to_str().unwrap(), "build a todo app").unwrap();
+    let f = setup_in(dir);
+    let last_commit = || {
+        git(
+            f.repo(),
+            &["show", "--no-renames", "--name-status", "--format=", "HEAD"],
+        )
+    };
 
-    let db_dir = tempfile::tempdir().unwrap();
-    let mut state = AppState::new(db_dir.path().join("test.db")).unwrap();
-    state.keychain_enabled = false;
-    let repo_path = p.to_string_lossy().to_string();
-    let (info, status) = repository::enroll_coding_repository(&repo_path).unwrap();
-    let walk_id = "idea-walk".to_string();
-    {
-        let db = state.db.lock();
-        let reg = repository::register_coding_repository(&db, &info, status).unwrap();
-        let walk = WalkRow::new_coding(
-            walk_id.clone(),
-            reg.repository_id,
-            "todo app".into(),
-            info.branch_ref,
-            info.head,
-            &now_rfc3339(),
-        );
-        db.create_walk(&walk).unwrap();
+    assert_eq!(f.generate(), GenerationOutcome::Generated(3));
+    let created = f.collect(&f.ready_object());
+    assert!(created.commit_hash.is_some(), "{}", created.message);
+    assert_eq!(last_commit(), "A\tsrc/a.rs\nA\tsrc/b.ts");
+    assert!(git(f.repo(), &["status", "--porcelain"]).is_empty());
+
+    f.generate();
+    let edited = f.collect(&f.ready_object());
+    assert!(edited.commit_hash.is_some(), "{}", edited.message);
+    assert_eq!(last_commit(), "M\tsrc/a.rs\nM\tsrc/b.ts");
+}
+
+#[test]
+fn implement_cannot_leave_files_outside_the_plan() {
+    use super::agents::implement::snapshot_dirty;
+
+    let f = setup();
+    let repo = f.repo().to_str().unwrap();
+    let allowed = HashSet::from(["src/new.rs".to_string()]);
+    fs::write(f.repo().join("src/new.rs"), "fn new() {}\n").unwrap();
+    assert_eq!(
+        snapshot_dirty(repo, &allowed)
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>(),
+        ["src/new.rs"]
+    );
+    fs::write(f.repo().join("src/extra.rs"), "fn extra() {}\n").unwrap();
+    let error = snapshot_dirty(repo, &allowed).unwrap_err().to_string();
+    assert!(error.contains("src/extra.rs"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn new_files_survive_a_failed_commit_and_can_be_retried() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = setup();
+    git(f.repo(), &["rm", "-q", "src/a.rs"]);
+    git(f.repo(), &["commit", "-m", "drop a.rs"]);
+    let hook = f.repo().join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    f.generate();
+    let deferred = f.collect(&f.ready_object());
+    assert!(deferred.success && deferred.commit_hash.is_none());
+    assert!(
+        deferred.message.contains("Commit deferred"),
+        "{}",
+        deferred.message
+    );
+
+    fs::remove_file(&hook).unwrap();
+    let repo = f.repo().to_str().unwrap();
+    let repo_id = f.walk().repository_id;
+    let retried = f
+        .state
+        .with_repo_lock(repo, || {
+            commit::commit_pending_under_lock(&f.state, &f.walk_id, repo, &repo_id)
+        })
+        .unwrap();
+    assert!(retried.success, "{}", retried.message);
+    assert_eq!(
+        git(
+            f.repo(),
+            &["show", "--no-renames", "--name-status", "--format=", "HEAD"]
+        ),
+        "A\tsrc/a.rs\nM\tsrc/b.ts"
+    );
+    assert!(git(f.repo(), &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn discard_removes_new_plan_files_only() {
+    use super::recovery::restore_scoped_paths;
+
+    let f = setup();
+    for path in [
+        "src/new.rs",
+        "src/staged.rs",
+        "src/intent.rs",
+        "src/mine.rs",
+    ] {
+        fs::write(f.repo().join(path), "fn new() {}\n").unwrap();
     }
-    let outcome = generate_with(&state, &walk_id, 0.0, 0.0).unwrap();
-    assert_eq!(outcome, GenerationOutcome::Generated(3));
+    fs::write(f.repo().join("src/a.rs"), "fn changed() {}\n").unwrap();
+    git(f.repo(), &["add", "src/staged.rs"]);
+    git(f.repo(), &["add", "--intent-to-add", "src/intent.rs"]);
+    let scopes = ["src/a.rs", "src/new.rs", "src/staged.rs", "src/intent.rs"]
+        .map(String::from)
+        .into();
+    let restored = restore_scoped_paths(f.repo().to_str().unwrap(), &scopes).unwrap();
+    assert_eq!(restored.len(), 4);
+    assert_eq!(git(f.repo(), &["status", "--porcelain"]), "?? src/mine.rs");
+    assert_eq!(
+        fs::read_to_string(f.repo().join("src/a.rs")).unwrap(),
+        "fn a() {}\n"
+    );
+}
+
+/// A real `cargo test` writes `Cargo.lock` and `target/`; only the lockfile belongs in the commit.
+#[test]
+fn new_cargo_project_commits_its_generated_lockfile() {
+    use super::agents::{implement, verify};
+    use super::council::AgreedPlan;
+    use super::recovery::restore_scoped_paths;
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    git(p, &["init", "-b", "main"]);
+    git(p, &["config", "user.name", "OnlyVibe Test"]);
+    git(p, &["config", "user.email", "test@onlyvibe.local"]);
+    repository::bootstrap_coding_repository(p.to_str().unwrap(), "a small library").unwrap();
+    let f = setup_in(dir);
+    f.generate();
+    let object_id = f.ready_object();
+    let proposal = f
+        .state
+        .db
+        .lock()
+        .get_proposal_by_object(&object_id)
+        .unwrap()
+        .unwrap();
+    let repo = f.repo().to_str().unwrap();
+    let plan = AgreedPlan {
+        goal: "Start the library".into(),
+        steps: vec![],
+        paths: vec!["Cargo.toml".into(), "src/lib.rs".into()],
+        verify: vec![],
+        commit: true,
+    };
+    let owned: HashSet<String> = context::with_lockfiles(&plan.paths).into_iter().collect();
+    let write = || {
+        fs::create_dir_all(f.repo().join("src")).unwrap();
+        fs::write(
+            f.repo().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            f.repo().join("src/lib.rs"),
+            "#[test]\nfn works() {\n    assert_eq!(1 + 1, 2);\n}\n",
+        )
+        .unwrap();
+        let verified = verify::run(&f.state, &f.walk_id, repo, &plan).unwrap();
+        assert!(verified.ok, "{}", verified.detail);
+        assert!(f.repo().join("target").is_dir());
+    };
+
+    write();
+    assert_eq!(restore_scoped_paths(repo, &owned).unwrap().len(), 3);
+    assert!(git(f.repo(), &["status", "--porcelain"]).is_empty());
+
+    write();
+    let hashes = implement::snapshot_dirty(repo, &owned).unwrap();
+    implement::finalize(
+        &f.state,
+        &f.walk_id,
+        &proposal.id,
+        &object_id,
+        &hashes,
+        proposal.base_revision,
+    )
+    .unwrap();
+    let repo_id = f.walk().repository_id;
+    let committed = f
+        .state
+        .with_repo_lock(repo, || {
+            commit::commit_pending_under_lock(&f.state, &f.walk_id, repo, &repo_id)
+        })
+        .unwrap();
+    assert!(committed.success, "{}", committed.message);
+    assert_eq!(
+        git(f.repo(), &["show", "--name-status", "--format=", "HEAD"]),
+        "A\tCargo.lock\nA\tCargo.toml\nA\tsrc/lib.rs"
+    );
+    assert!(git(f.repo(), &["status", "--porcelain"]).is_empty());
+    let editable = context::allowlisted_tracked_paths(f.repo()).unwrap();
+    assert!(editable.contains("Cargo.toml") && !editable.contains("Cargo.lock"));
 }

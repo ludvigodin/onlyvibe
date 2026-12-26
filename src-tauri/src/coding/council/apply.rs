@@ -7,6 +7,7 @@ use super::commit;
 use super::{deliberate, MAX_COUNCILS};
 use crate::coding::agents::implement;
 use crate::coding::agents::verify::{self, VerifyResult};
+use crate::coding::context;
 use crate::coding::{check_workspace, load_walk_and_repo, reconcile_walk, sync_head_if_clean};
 use crate::error::{AppError, AppResult};
 use crate::persistence::{BoardTask, Database};
@@ -425,18 +426,19 @@ fn run_claimed_pipeline(
             }
         };
 
+        let owned = context::with_lockfiles(&plan.paths);
         if let Err(e) = {
             let db = state.db.lock();
             db.board_set_task_status(task.id, "implementing")?;
             db.set_proposal_status(&proposal_id, "implementing", &now_rfc3339())?;
-            db.board_lock_paths(walk_id, task.id, &plan.paths)
+            db.board_lock_paths(walk_id, task.id, &owned)
         } {
             let db = state.db.lock();
             let _ = db.board_fail_task(&proposal_id, &e.to_string());
             return Ok(fail(format!("Could not lock paths: {e}")));
         }
 
-        let allowed: HashSet<String> = plan.paths.iter().cloned().collect();
+        let allowed: HashSet<String> = owned.into_iter().collect();
         if let Err(e) = implement::write_changes(repo_path, &walk.seed, &title, &plan, None) {
             let err = e.to_string();
             let db = state.db.lock();
