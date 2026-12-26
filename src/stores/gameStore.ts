@@ -328,9 +328,15 @@ export const useGameStore = create<GameStore>((set, get) => ({
         const revised = nearby.workspaceRevision > s.workspaceRevision;
         const existing = s.objects.filter((object) => {
           if (isQueuedProposal(object)) return incomingIds.has(object.id);
-          return (
-            !revised || object.type !== "proposal" || object.status !== "ready"
+          if (object.type !== "proposal" || object.status !== "ready") {
+            return true;
+          }
+          // They also include every ready idea in view, so one that is missing there is gone.
+          const distance = Math.hypot(
+            object.position[0] - position[0],
+            object.position[2] - position[2],
           );
+          return !revised && distance > s.constants.visibilityRadius;
         });
         return {
           objects: mergeWorldObjects(existing, incoming, s.tombstones),
@@ -424,17 +430,10 @@ export const useGameStore = create<GameStore>((set, get) => ({
     if (result.success && (result.applied || result.alreadyApplied)) {
       set((s) => {
         const revision = result.workspaceRevision ?? s.workspaceRevision;
-        const revised = revision > s.workspaceRevision;
         const current = revision >= s.workspaceRevision;
         return {
           tombstones: new Set([...s.tombstones, result.objectId]),
-          objects: s.objects.filter(
-            (object) =>
-              object.id !== result.objectId &&
-              (!revised ||
-                object.type !== "proposal" ||
-                object.status !== "ready"),
-          ),
+          objects: s.objects.filter((object) => object.id !== result.objectId),
           score: current ? (result.score ?? s.score) : s.score,
           pendingCount: current
             ? (result.pendingCount ?? s.pendingCount)

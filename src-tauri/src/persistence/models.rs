@@ -241,3 +241,14 @@ pub struct CommitFinalized {
     pub workspace_revision: i64,
     pub already_committed: bool,
 }
+
+/// An idea and where it sits on the map, as the recommender sees it.
+#[derive(Debug, Clone)]
+pub struct PlacedIdea {
+    /// `Title — summary`
+    pub line: String,
+    /// "on the map", "collected" or "built"
+    pub state: &'static str,
+    pub x: f64,
+    pub z: f64,
+}

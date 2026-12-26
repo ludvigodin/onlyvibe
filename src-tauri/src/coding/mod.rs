@@ -28,6 +28,7 @@ use crate::state::{now_rfc3339, AppState};
 use crate::world;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::time::Duration;
 
 /// Ready proposals to keep within reach of the player.
 pub const TARGET_READY_PROPOSALS: i64 = 10;
@@ -150,7 +151,9 @@ pub fn reconcile_walk(state: &AppState, walk_id: &str) -> AppResult<Option<Strin
 /// walk and blocks further mutation if the state is ambiguous.
 pub fn reconcile_on_resume(state: &AppState, walk_id: &str) -> AppResult<()> {
     let (_walk, repo) = load_walk_and_repo(state, walk_id)?;
-    state.try_with_repo_lock(&repo.path, || reconcile_walk(state, walk_id))?;
+    state.try_with_repo_lock(&repo.path, Duration::ZERO, || {
+        reconcile_walk(state, walk_id)
+    })?;
     Ok(())
 }
 
@@ -219,6 +222,7 @@ pub fn repin_to_current_head_locked(state: &AppState, walk_id: &str) -> AppResul
     let now = now_rfc3339();
     let db = state.db.lock();
     db.repin_walk_head(walk_id, &head, &now)?;
+    state.note_outside_change(walk_id);
     Ok(head)
 }
 

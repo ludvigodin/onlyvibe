@@ -111,9 +111,10 @@ pub fn title_from_memory_line(line: &str) -> String {
     line.to_string()
 }
 
-/// Titles the recommender must not near-duplicate: map ideas + walk memory.
+/// Titles the recommender must not near-duplicate: map and collected ideas + walk memory.
 pub fn avoid_titles_from_context(
     existing_ideas: &[String],
+    collected: &[String],
     recent_applied: &[String],
     skipped_or_failed: &[String],
     fail_notes: &[String],
@@ -127,8 +128,9 @@ pub fn avoid_titles_from_context(
     for t in existing_ideas {
         push(t.trim().to_string());
     }
-    for line in recent_applied
+    for line in collected
         .iter()
+        .chain(recent_applied.iter())
         .chain(skipped_or_failed.iter())
         .chain(fail_notes.iter())
     {
@@ -221,12 +223,14 @@ mod tests {
     fn avoid_titles_merges_map_and_memory() {
         let avoid = avoid_titles_from_context(
             &["Ready idea".into()],
+            &["Collected idea — waits its turn".into()],
             &["Applied one — did the thing".into()],
             &["Old idea (stale)".into()],
             &["Failed idea: verify blew up".into()],
         );
         assert!(avoid.iter().any(|t| t == "Ready idea"));
         assert!(avoid.iter().any(|t| t == "Applied one"));
+        assert!(is_near_duplicate("Collected the idea", &avoid));
         assert!(avoid.iter().any(|t| t == "Old idea"));
         assert!(avoid.iter().any(|t| t == "Failed idea"));
         assert!(is_near_duplicate("applied One!", &avoid));

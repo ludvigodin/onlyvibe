@@ -126,14 +126,13 @@ const RIM_ASPECT: f64 = 0.73;
 const PROPOSAL_GAP_X: f64 = 4.3;
 const PROPOSAL_GAP_Z: f64 = 2.1;
 
-/// Fill gaps around the player, using thematic affinity as a small preference.
-pub(crate) fn find_fog_rim_position(
+/// Find an open spot around the player, preferring the emptiest direction.
+pub(crate) fn find_open_spot(
     seed: &str,
     key: &str,
     cx: f64,
     cz: f64,
     occupied: &[(f64, f64)],
-    affinity: Option<(f64, f64)>,
 ) -> Option<(f64, f64)> {
     let nearby_angles: Vec<f64> = occupied
         .iter()
@@ -145,9 +144,6 @@ pub(crate) fn find_fog_rim_position(
                 .then(|| (dz / RIM_ASPECT).atan2(dx))
         })
         .collect();
-    let affinity_angle = affinity
-        .filter(|&(x, z)| (x - cx).hypot(z - cz) <= PROPOSAL_REFILL_RADIUS)
-        .map(|(x, z)| ((z - cz) / RIM_ASPECT).atan2(x - cx));
 
     const CANDIDATES: usize = 48;
     let start = stable_f64(seed, &format!("{key}-angle"));
@@ -171,10 +167,9 @@ pub(crate) fn find_fog_rim_position(
             .iter()
             .map(|occupied_angle| (angle - occupied_angle).cos())
             .fold(-1.0, f64::max);
-        let affinity_score = affinity_angle.map_or(0.0, |a| 0.12 * (angle - a).cos());
         // Prefer full label spacing, while allowing tighter gaps in a nearly full ring.
         let overlap_penalty = 5.0 * (1.0 - nearest).max(0.0);
-        let score = -crowding + 0.22 * nearest.min(2.0) + affinity_score - overlap_penalty;
+        let score = -crowding + 0.22 * nearest.min(2.0) - overlap_penalty;
         if score > best_score {
             best = Some((px, pz));
             best_score = score;
@@ -203,32 +198,18 @@ pub(crate) fn ensure_chunk_row(
     Ok(chunk_id)
 }
 
-/// Build (not insert) the world object for a proposal on the fog rim around `(cx, cz)`.
-/// Optional `affinity` pulls placement toward a nearby cluster. Persisting is done atomically
+/// Build (not insert) the world object for a proposal at `(px, pz)`. Persisting is done atomically
 /// with the proposal by `Database::insert_ready_proposal`.
-pub(crate) fn place_proposal_object_affinity(
+pub(crate) fn proposal_object(
     db: &Database,
     walk: &WalkRow,
     proposal_id: &str,
     title: &str,
-    cx: f64,
-    cz: f64,
-    occupied: &[(f64, f64)],
-    affinity: Option<(f64, f64)>,
-) -> AppResult<Option<ObjectRow>> {
-    let Some((px, pz)) = find_fog_rim_position(
-        &walk.seed,
-        &format!("proposal:{proposal_id}"),
-        cx,
-        cz,
-        occupied,
-        affinity,
-    ) else {
-        return Ok(None);
-    };
+    (px, pz): (f64, f64),
+) -> AppResult<ObjectRow> {
     let (chunk_x, chunk_z) = chunk_coords(px, pz);
     let chunk_id = ensure_chunk_row(db, &walk.id, chunk_x, chunk_z)?;
-    Ok(Some(ObjectRow {
+    Ok(ObjectRow {
         id: stable_id(&walk.id, &[&format!("obj:proposal:{proposal_id}")]),
         walk_id: walk.id.clone(),
         chunk_id,
@@ -243,7 +224,7 @@ pub(crate) fn place_proposal_object_affinity(
         command: None,
         status: Some("ready".into()),
         collected: false,
-    }))
+    })
 }
 
 /// The walk's world around `(x, z)`: persisted ready proposals (no Commit portal — council
@@ -272,16 +253,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proposals_fill_all_directions_even_with_affinity() {
+    fn open_spots_fill_all_directions() {
         let (cx, cz) = (25.0, -16.0);
         for i in 0..40 {
             let seed = format!("seed-{i}");
             let mut occupied = Vec::new();
             for j in 0..10 {
                 let key = format!("proposal:{j}");
-                let (x, z) =
-                    find_fog_rim_position(&seed, &key, cx, cz, &occupied, Some((cx + 6.0, cz)))
-                        .expect("the ring should have room for a full local buffer");
+                let (x, z) = find_open_spot(&seed, &key, cx, cz, &occupied)
+                    .expect("the ring should have room for a full local buffer");
                 assert!((x - cx).hypot(z - cz) <= PROPOSAL_REFILL_RADIUS);
                 occupied.push((x, z));
             }

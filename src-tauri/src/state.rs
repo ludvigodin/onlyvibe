@@ -1,9 +1,11 @@
+use crate::coding::agents::recommender::ProjectSnapshot;
 use crate::error::{AppError, AppResult};
 use crate::persistence::{Database, OpenAiKeyStatus};
 use parking_lot::Mutex;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 const KEYCHAIN_SERVICE: &str = "onlyvibe";
 const KEYCHAIN_ACCOUNT: &str = "openai_api_key";
@@ -21,10 +23,26 @@ pub struct AppState {
     pub generation_inflight: Mutex<HashSet<String>>,
     /// One queue worker per walk. The value records a wake while that worker is running.
     queue_workers: Mutex<HashMap<String, bool>>,
+    /// The project as it was when a walk's running build started, so new ideas need not wait for it.
+    build_snapshots: Mutex<HashMap<String, Arc<ProjectSnapshot>>>,
+    /// How often each walk's project changed outside OnlyVibe.
+    outside_changes: Mutex<HashMap<String, u64>>,
 }
 
 /// Max concurrent code-generation jobs across walks.
 pub const MAX_GENERATION_JOBS: usize = 2;
+
+/// Shares a build's starting snapshot until the build ends.
+pub struct BuildSnapshotGuard<'a> {
+    state: &'a AppState,
+    walk_id: String,
+}
+
+impl Drop for BuildSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        self.state.build_snapshots.lock().remove(&self.walk_id);
+    }
+}
 
 /// RAII slot for one in-flight generation job.
 pub struct GenerationGuard<'a> {
@@ -49,6 +67,8 @@ impl AppState {
             keychain_enabled: std::env::var_os("ONLYVIBE_DISABLE_KEYCHAIN").is_none(),
             generation_inflight: Mutex::new(HashSet::new()),
             queue_workers: Mutex::new(HashMap::new()),
+            build_snapshots: Mutex::new(HashMap::new()),
+            outside_changes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -61,15 +81,55 @@ impl AppState {
         f()
     }
 
-    pub fn try_with_repo_lock<F, T>(&self, repo_path: &str, f: F) -> AppResult<Option<T>>
+    /// Run `f` under the repository lock, or return `None` if it stays busy for `wait`.
+    pub fn try_with_repo_lock<F, T>(
+        &self,
+        repo_path: &str,
+        wait: Duration,
+        f: F,
+    ) -> AppResult<Option<T>>
     where
         F: FnOnce() -> AppResult<T>,
     {
         let lock = self.repo_lock(repo_path);
-        let Some(_guard) = lock.try_lock() else {
+        let Some(_guard) = lock.try_lock_for(wait) else {
             return Ok(None);
         };
         f().map(Some)
+    }
+
+    pub fn share_build_snapshot(
+        &self,
+        walk_id: &str,
+        snapshot: ProjectSnapshot,
+    ) -> BuildSnapshotGuard<'_> {
+        self.build_snapshots
+            .lock()
+            .insert(walk_id.to_string(), Arc::new(snapshot));
+        BuildSnapshotGuard {
+            state: self,
+            walk_id: walk_id.to_string(),
+        }
+    }
+
+    pub fn build_snapshot(&self, walk_id: &str) -> Option<Arc<ProjectSnapshot>> {
+        self.build_snapshots.lock().get(walk_id).cloned()
+    }
+
+    pub fn note_outside_change(&self, walk_id: &str) {
+        *self
+            .outside_changes
+            .lock()
+            .entry(walk_id.to_string())
+            .or_default() += 1;
+    }
+
+    pub fn outside_changes(&self, walk_id: &str) -> u64 {
+        self.outside_changes
+            .lock()
+            .get(walk_id)
+            .copied()
+            .unwrap_or_default()
     }
 
     fn repo_lock(&self, repo_path: &str) -> Arc<Mutex<()>> {

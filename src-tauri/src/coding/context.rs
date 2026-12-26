@@ -95,7 +95,7 @@ impl RepoSignals {
             return String::new();
         }
         let mut s = String::from(
-            "\n## Signals (prefer tasks grounded in these; soft polish only if empty)\n",
+            "\n## Signals (where the code is unfinished or active; background, not a to-do list)\n",
         );
         let push = |s: &mut String, label: &str, items: &[String]| {
             if items.is_empty() {
@@ -200,7 +200,6 @@ fn signal_path(entry: &str) -> &str {
 #[derive(Debug, Clone)]
 pub struct CodeContext {
     pub seed: String,
-    pub revision: i64,
     pub head: String,
     #[allow(dead_code)] // part of the digest; kept for diagnostics
     pub branch_ref: String,
@@ -213,6 +212,8 @@ pub struct CodeContext {
     pub recent_commits: Vec<String>,
     /// Titles of recently applied / committed recommendations (walk memory).
     pub recent_applied: Vec<String>,
+    /// Ideas the player collected that are waiting or being built, in build order.
+    pub collected: Vec<String>,
     /// Titles of ideas already on the map, to avoid duplicates.
     pub existing_ideas: Vec<String>,
     /// Stale or failed proposal titles (skipped / expired / superseded / failed).
@@ -233,6 +234,7 @@ impl CodeContext {
     /// Whether any walk-memory lists are non-empty (for prompt / tests).
     pub fn has_walk_memory(&self) -> bool {
         !self.recent_applied.is_empty()
+            || !self.collected.is_empty()
             || !self.existing_ideas.is_empty()
             || !self.skipped_or_failed.is_empty()
             || !self.fail_notes.is_empty()
@@ -241,6 +243,7 @@ impl CodeContext {
 
 /// Bounds for walk memory lists fed into the recommender.
 pub const MAX_WALK_MEMORY_APPLIED: usize = 8;
+pub const MAX_WALK_MEMORY_COLLECTED: usize = 24;
 pub const MAX_WALK_MEMORY_SKIPPED: usize = 8;
 pub const MAX_WALK_MEMORY_FAIL_NOTES: usize = 6;
 
@@ -255,6 +258,14 @@ pub fn format_walk_memory_section(ctx: &CodeContext) -> String {
     if !ctx.recent_applied.is_empty() {
         out.push_str("Applied recently:\n");
         for t in &ctx.recent_applied {
+            out.push_str(&format!("- {t}\n"));
+        }
+    }
+    if !ctx.collected.is_empty() {
+        out.push_str(
+            "Collected by the player, built in this order before anything new (part of the product; suggest what builds on them):\n",
+        );
+        for t in &ctx.collected {
             out.push_str(&format!("- {t}\n"));
         }
     }
@@ -1185,8 +1196,6 @@ pub fn build_context(
     revision: i64,
     head: &str,
     branch_ref: &str,
-    recent_applied: Vec<String>,
-    existing_ideas: Vec<String>,
 ) -> AppResult<CodeContext> {
     let words = seed_words(seed);
     let index = git::ls_files_stage(root, None)?;
@@ -1212,8 +1221,12 @@ pub fn build_context(
         .map(|path| {
             let lower = path.to_lowercase();
             let seed_score = words.iter().filter(|w| lower.contains(w.as_str())).count();
-            // Seed remains primary; signal boosts prefer markers / recent / thin tests.
-            let score = seed_score * 10 + signals.boost_for(&path);
+            // The written starting idea always comes first. Then the seed, then signals.
+            let score = if path == git::BOOTSTRAP_IDEA_FILE {
+                usize::MAX
+            } else {
+                seed_score * 10 + signals.boost_for(&path)
+            };
             (score, path)
         })
         .collect();
@@ -1281,15 +1294,15 @@ pub fn build_context(
     }
     Ok(CodeContext {
         seed: seed.to_string(),
-        revision,
         head: head.to_string(),
         branch_ref: branch_ref.to_string(),
         files,
         tree,
         manifests,
         recent_commits,
-        recent_applied,
-        existing_ideas,
+        recent_applied: Vec::new(),
+        collected: Vec::new(),
+        existing_ideas: Vec::new(),
         skipped_or_failed: Vec::new(),
         fail_notes: Vec::new(),
         signals,
@@ -1422,16 +1435,7 @@ tokio = { version = "1" }
         );
 
         let head = git::head_commit(p).unwrap();
-        let ctx = build_context(
-            p,
-            "improve nav helpers",
-            0,
-            &head,
-            "refs/heads/main",
-            vec![],
-            vec![],
-        )
-        .unwrap();
+        let ctx = build_context(p, "improve nav helpers", 0, &head, "refs/heads/main").unwrap();
 
         assert!(!ctx.files.is_empty());
         assert!(ctx.files.len() <= MAX_CONTEXT_FILES);
@@ -1518,10 +1522,24 @@ tokio = { version = "1" }
     }
 
     #[test]
+    fn starting_idea_stays_in_context_as_the_project_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init"]);
+        fs::write(root.join("idea.txt"), "A calm notes app\n").unwrap();
+        for i in 0..MAX_CONTEXT_FILES + 3 {
+            fs::write(root.join(format!("notes{i}.rs")), "fn notes() {}\n").unwrap();
+        }
+        git(root, &["add", "."]);
+        let ctx = build_context(root, "notes", 0, "h", "b").unwrap();
+        assert_eq!(ctx.files.len(), MAX_CONTEXT_FILES);
+        assert!(ctx.file("idea.txt").is_some());
+    }
+
+    #[test]
     fn walk_memory_section_lists_applied_offered_and_failures() {
         let ctx = CodeContext {
             seed: "x".into(),
-            revision: 0,
             head: "0".repeat(40),
             branch_ref: "refs/heads/main".into(),
             files: vec![],
@@ -1529,6 +1547,7 @@ tokio = { version = "1" }
             manifests: vec![],
             recent_commits: vec![],
             recent_applied: vec!["Ship nav helper — tighten routing".into()],
+            collected: vec!["Tag filter — narrow the list by tag".into()],
             existing_ideas: vec!["Improve a.rs".into()],
             skipped_or_failed: vec!["Old fog idea (stale)".into()],
             fail_notes: vec!["Broken verify: cargo test failed".into()],
@@ -1540,6 +1559,8 @@ tokio = { version = "1" }
         assert!(section.contains("Walk memory"));
         assert!(section.contains("Applied recently"));
         assert!(section.contains("Ship nav helper"));
+        assert!(section.contains("Collected by the player"));
+        assert!(section.contains("Tag filter"));
         assert!(section.contains("Already offered"));
         assert!(section.contains("Improve a.rs"));
         assert!(section.contains("Skipped, stale, or failed"));

@@ -187,13 +187,14 @@ fn collects_are_nonblocking_and_drain_in_swallow_order() {
     proposals.sort_unstable();
     let first = &proposals[1].1;
     let second = &proposals[0].1;
-    let repo = f.repo().to_str().unwrap();
+    // The app locks the registered path, which can differ from the temp path on macOS.
+    let (_, repo) = load_walk_and_repo(&f.state, &f.walk_id).unwrap();
     std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::channel();
         let state = &f.state;
         let walk_id = &f.walk_id;
         let receipts = state
-            .with_repo_lock(repo, || {
+            .with_repo_lock(&repo.path, || {
                 scope.spawn(move || {
                     let receipts = [first, second, second]
                         .map(|id| enqueue_proposal(state, walk_id, id).unwrap());
@@ -274,11 +275,8 @@ fn distant_ready_proposals_do_not_block_nearby_refill() {
         for i in 0..TARGET_READY_PROPOSALS {
             let id = format!("existing-{i}");
             let title = format!("Earlier idea {i}");
-            let object = world::place_proposal_object_affinity(
-                &db, &walk, &id, &title, distant_x, 0.0, &occupied, None,
-            )
-            .unwrap()
-            .unwrap();
+            let spot = world::find_open_spot(&walk.seed, &id, distant_x, 0.0, &occupied).unwrap();
+            let object = world::proposal_object(&db, &walk, &id, &title, spot).unwrap();
             let proposal = CodeProposalRow {
                 id,
                 object_id: object.id.clone(),
@@ -1033,4 +1031,150 @@ fn discard_without_a_saved_copy_changes_nothing() {
     let restored = discard().unwrap();
     assert!(restored.success, "{}", restored.message);
     assert_eq!(status(), "M src/a.rs");
+}
+
+#[test]
+fn new_recommendations_move_on_from_collected_ideas() {
+    let f = setup();
+    assert_eq!(f.generate(), GenerationOutcome::Generated(3));
+    let collected: Vec<String> = {
+        let db = f.state.db.lock();
+        let titles = db.ready_proposal_titles(&f.walk_id).unwrap();
+        for id in db.proposal_meta_for_walk(&f.walk_id).unwrap().into_keys() {
+            let proposal = db.get_proposal_by_object(&id).unwrap().unwrap();
+            db.board_enqueue_collect(&f.walk_id, &proposal.id).unwrap();
+        }
+        titles
+    };
+    assert_eq!(collected.len(), 3);
+
+    // Nothing is built yet, so the collected ideas are all still waiting.
+    assert_eq!(f.generate(), GenerationOutcome::Generated(3));
+    let offered = f.state.db.lock().ready_proposal_titles(&f.walk_id).unwrap();
+    for title in &offered {
+        assert!(!collected.contains(title), "{title} was offered again");
+    }
+}
+
+#[test]
+fn recommendations_that_wait_for_a_build_use_its_result() {
+    let f = setup();
+    f.generate();
+    let (_, repo) = load_walk_and_repo(&f.state, &f.walk_id).unwrap();
+    std::thread::scope(|scope| {
+        let waiting = f
+            .state
+            .with_repo_lock(&repo.path, || {
+                let waiting = scope.spawn(|| f.generate());
+                for _ in 0..400 {
+                    if f.walk().generation_status.as_deref() == Some("generating") {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                // Let the request reach the lock that this build is holding.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                f.accept_uncommitted(&[("src/a.rs", "fn built() {}\n")]);
+                Ok(waiting)
+            })
+            .unwrap();
+        assert_eq!(waiting.join().unwrap(), GenerationOutcome::Generated(3));
+    });
+}
+
+/// A real build is held open inside its commit while the player asks for new ideas.
+#[cfg(unix)]
+#[test]
+fn new_ideas_appear_during_a_build_and_outlive_it() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let f = setup();
+    f.generate();
+    let signals = tempfile::tempdir().unwrap();
+    let (started, finish) = (
+        signals.path().join("started"),
+        signals.path().join("finish"),
+    );
+    let hook = f.repo().join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    // The hook gives up after about four seconds, so a regression fails instead of hanging.
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ntouch '{}'\ni=0\nwhile [ ! -f '{}' ] && [ $i -lt 80 ]; do sleep 0.05; i=$((i+1)); done\n",
+            started.display(),
+            finish.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let collected = f.ready_object();
+    assert!(
+        enqueue_proposal(&f.state, &f.walk_id, &collected)
+            .unwrap()
+            .queued
+    );
+    let ready = || f.state.db.lock().ready_proposal_titles(&f.walk_id).unwrap();
+    let before = ready();
+    assert_eq!(before.len(), 2);
+
+    std::thread::scope(|scope| {
+        let build = scope.spawn(|| process_one_queued(&f.state, &f.walk_id).unwrap().unwrap());
+        for _ in 0..1000 {
+            if started.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(started.exists(), "the build never reached its commit");
+        assert_eq!(f.generate(), GenerationOutcome::Generated(3));
+        assert!(!build.is_finished(), "new ideas waited for the build");
+        fs::write(&finish, "").unwrap();
+        let built = build.join().unwrap();
+        assert!(built.commit_hash.is_some(), "{}", built.message);
+    });
+
+    let after = ready();
+    assert_eq!(after.len(), 5);
+    assert!(before.iter().all(|title| after.contains(title)));
+    fs::remove_file(&hook).unwrap();
+    let next = f.collect(&f.ready_object());
+    assert!(next.applied, "{}", next.message);
+}
+
+#[test]
+fn ideas_leave_the_map_when_the_project_changes_outside_onlyvibe() {
+    let f = setup();
+    f.generate();
+    fs::write(f.repo().join("src/a.rs"), "fn outside() {}\n").unwrap();
+    git(f.repo(), &["commit", "-qam", "outside"]);
+    repin_to_current_head(&f.state, &f.walk_id).unwrap();
+    assert!(f
+        .state
+        .db
+        .lock()
+        .ready_proposal_titles(&f.walk_id)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn the_map_tells_built_collected_and_open_ideas_apart() {
+    let f = setup();
+    f.generate();
+    assert!(f.collect(&f.ready_object()).applied);
+    enqueue_proposal(&f.state, &f.walk_id, &f.ready_object()).unwrap();
+    let mut states: Vec<_> = f
+        .state
+        .db
+        .lock()
+        .ideas_on_map(&f.walk_id)
+        .unwrap()
+        .into_iter()
+        .map(|idea| idea.state)
+        .collect();
+    states.sort_unstable();
+    assert_eq!(states, ["built", "collected", "on the map"]);
 }

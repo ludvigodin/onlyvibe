@@ -131,7 +131,7 @@ fn tx_score_and_pending(
     Ok((score, pending, revision))
 }
 
-/// Mark every still-ready proposal for the walk stale (conservative invalidation after any change).
+/// Mark every still-ready proposal for the walk stale (the project changed outside OnlyVibe).
 fn stale_ready_proposals(
     tx: &rusqlite::Transaction<'_>,
     walk_id: &str,
@@ -147,6 +147,39 @@ fn stale_ready_proposals(
         params![walk_id, now],
     )?;
     Ok(())
+}
+
+/// OnlyVibe's own build keeps the other ideas on the map: they stay collectable, and the council
+/// plans each one against the current files anyway.
+fn keep_ready_proposals(tx: &rusqlite::Transaction<'_>, walk_id: &str) -> AppResult<()> {
+    tx.execute(
+        "UPDATE code_proposals
+         SET base_revision=(SELECT COALESCE(workspace_revision, 0) FROM walks WHERE id=?1)
+         WHERE walk_id=?1 AND status='ready'",
+        params![walk_id],
+    )?;
+    Ok(())
+}
+
+/// `Title — summary` for the recommender's walk memory.
+fn memory_line(title: &str, summary: &str) -> Option<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let summary: String = summary
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(120)
+        .collect();
+    Some(if summary.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} — {summary}")
+    })
 }
 
 impl Database {
@@ -315,39 +348,36 @@ impl Database {
         Ok(out)
     }
 
-    /// Ready proposal titles nearest to `(x, z)`, for neighbor-conditioned generation.
-    pub fn ready_neighbor_titles(
-        &self,
-        walk_id: &str,
-        x: f64,
-        z: f64,
-        limit: usize,
-    ) -> AppResult<Vec<(String, f64, f64)>> {
+    /// Every idea the player can see or has collected, with its place on the map.
+    pub fn ideas_on_map(&self, walk_id: &str) -> AppResult<Vec<PlacedIdea>> {
         let mut stmt = self.conn.prepare(
-            "SELECT p.title, o.position_x, o.position_z
+            "SELECT p.title, p.summary, p.status, o.position_x, o.position_z
              FROM code_proposals p
              JOIN world_objects o ON o.id = p.object_id
-             WHERE p.walk_id=?1 AND p.status='ready' AND o.collected=0",
+             WHERE p.walk_id=?1
+               AND p.status IN ('ready','queued','discussing','implementing','applied','done')
+             ORDER BY p.created_at, p.id",
         )?;
         let rows = stmt.query_map(params![walk_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, f64>(1)?,
-                r.get::<_, f64>(2)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, f64>(4)?,
             ))
         })?;
-        let mut scored: Vec<(String, f64, f64, f64)> = Vec::new();
+        let mut out = Vec::new();
         for r in rows {
-            let (title, px, pz) = r?;
-            let d = ((px - x).powi(2) + (pz - z).powi(2)).sqrt();
-            scored.push((title, px, pz, d));
+            let (title, summary, status, x, z) = r?;
+            let state = match status.as_str() {
+                "ready" => "on the map",
+                "applied" | "done" => "built",
+                _ => "collected",
+            };
+            out.extend(memory_line(&title, &summary).map(|line| PlacedIdea { line, state, x, z }));
         }
-        scored.sort_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal));
-        Ok(scored
-            .into_iter()
-            .take(limit)
-            .map(|(t, px, pz, _)| (t, px, pz))
-            .collect())
+        Ok(out)
     }
 
     /// Cull ready, uncollected proposals outside `radius` of `(x, z)` (deep fog). Returns how many
@@ -741,7 +771,7 @@ impl Database {
             "UPDATE board_tasks SET status='done', owner=NULL, lease=NULL WHERE proposal_id=?1",
             params![proposal_id],
         )?;
-        stale_ready_proposals(&tx, walk_id, now)?;
+        keep_ready_proposals(&tx, walk_id)?;
         let (score, pending, revision) = tx_score_and_pending(&tx, walk_id)?;
         tx.commit()?;
         Ok(ApplyFinalized {
@@ -847,23 +877,27 @@ impl Database {
         let mut out = Vec::new();
         for r in rows {
             let (title, summary) = r?;
-            let title = title.trim();
-            if title.is_empty() {
-                continue;
-            }
-            let summary: String = summary
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>()
-                .trim()
-                .chars()
-                .take(120)
-                .collect();
-            if summary.is_empty() {
-                out.push(title.to_string());
-            } else {
-                out.push(format!("{title} — {summary}"));
-            }
+            out.extend(memory_line(&title, &summary));
+        }
+        Ok(out)
+    }
+
+    /// Ideas the player collected that are waiting or being built, in build order.
+    pub fn walk_memory_collected(&self, walk_id: &str, limit: usize) -> AppResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.title, p.summary FROM code_proposals p
+             JOIN board_tasks t ON t.proposal_id = p.id
+             WHERE p.walk_id=?1 AND p.status IN ('queued','discussing','implementing')
+             ORDER BY t.ts, t.id
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![walk_id, limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (title, summary) = r?;
+            out.extend(memory_line(&title, &summary));
         }
         Ok(out)
     }
@@ -1276,7 +1310,7 @@ impl Database {
                     expected_head=?2, recovery_status=NULL, updated_at=?3 WHERE id=?4",
             params![points, commit_hash, now, batch.walk_id],
         )?;
-        stale_ready_proposals(&tx, &batch.walk_id, now)?;
+        keep_ready_proposals(&tx, &batch.walk_id)?;
         if let Some(action_id) = &batch.action_id {
             tx.execute(
                 "UPDATE world_objects SET status='available', collected=0 WHERE id=?1",

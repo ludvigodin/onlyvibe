@@ -24,6 +24,12 @@ const proposals: CodeProposalObject[] = ["first", "second"].map((id) => ({
   removedLines: 0,
 }));
 
+/** Never collected: one within view of the player, one far outside it. */
+const uncollected: CodeProposalObject[] = [
+  { ...proposals[0], id: "inView", position: [2, 0, 0] },
+  { ...proposals[0], id: "farAway", position: [35, 0, 0] },
+];
+
 const receipt = (id: string): ApplyProposalResult => ({
   success: true,
   applied: false,
@@ -35,7 +41,7 @@ const receipt = (id: string): ApplyProposalResult => ({
 });
 
 async function testQueueReceipts() {
-  let liveObjects = proposals;
+  let liveObjects = [...proposals, ...uncollected];
   let score = 0;
   let revision = 0;
   const pending = new Map<string, (receipt: ApplyProposalResult) => void>();
@@ -65,7 +71,7 @@ async function testQueueReceipts() {
   useGameStore.setState({
     sessionId: "walk",
     screen: "playing",
-    objects: proposals,
+    objects: liveObjects,
   });
   const stop = await onProposalResult(({ sessionId, result }) =>
     store().acceptProposalResult(sessionId, result),
@@ -79,7 +85,7 @@ async function testQueueReceipts() {
     assert.equal(store().mutating, false);
     assert.deepEqual(store().position, [1, 0, 0]);
 
-    liveObjects = [{ ...proposals[1], status: "queued" }];
+    liveObjects = [{ ...proposals[1], status: "queued" }, uncollected[0]];
     pending.get("second")?.(receipt("second"));
     assert.equal(await second, true);
 
@@ -101,10 +107,16 @@ async function testQueueReceipts() {
     assert.equal(await first, true);
     assert.equal(store().score, 10);
     assert.equal(store().lastCommitHash, "abc123");
-    assert.deepEqual(
-      store().objects.map(({ id, status }) => [id, status]),
-      [["second", "queued"]],
-    );
+    // The other ideas stay on the map when a build finishes.
+    const onMap = () =>
+      store()
+        .objects.map(({ id, status }) => `${id} ${status}`)
+        .sort();
+    assert.deepEqual(onMap(), [
+      "farAway ready",
+      "inView ready",
+      "second queued",
+    ]);
 
     // A commit that failed earlier can go through later, without an idea attached.
     await emit("proposal-result", {
@@ -126,6 +138,11 @@ async function testQueueReceipts() {
     });
     assert.equal(store().lastCommitHash, "def456");
     assert.equal(store().error, "Commit verification failed");
+
+    // An idea in view that the backend no longer lists is gone, even without a new revision.
+    liveObjects = [{ ...proposals[1], status: "queued" }];
+    await store().refreshChunks();
+    assert.deepEqual(onMap(), ["farAway ready", "second queued"]);
 
     // A world snapshot can settle the queue even when a completion event was missed.
     liveObjects = [];

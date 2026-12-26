@@ -6,6 +6,7 @@
 use super::commit;
 use super::{deliberate, MAX_COUNCILS};
 use crate::coding::agents::implement;
+use crate::coding::agents::recommender;
 use crate::coding::agents::verify::{self, VerifyResult};
 use crate::coding::context;
 use crate::coding::recovery::save_accepted_files;
@@ -428,6 +429,11 @@ fn run_claimed_pipeline(
             let _ = db.board_fail_task(&proposal_id, &e.to_string());
             return Ok(fail(e.to_string()));
         }
+
+        // The map keeps growing from this state while the agents edit files.
+        let _snapshot = recommender::read_project(state, &walk, repo_path)
+            .ok()
+            .map(|snapshot| state.share_build_snapshot(walk_id, snapshot));
 
         let plan = match deliberate(
             state,
