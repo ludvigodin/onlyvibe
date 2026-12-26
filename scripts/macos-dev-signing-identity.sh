@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Resolve a stable macOS code-signing identity for local `tauri dev`.
-# Prints the identity name on stdout. Creates "OnlyVibe Dev" when nothing else fits.
+# Prints what `codesign --sign` needs on stdout: the certificate's SHA-1, or "-" for a plain local
+# signature. Creates "OnlyVibe Dev" when nothing else fits.
 #
 # Why: ad-hoc signatures change every rebuild, so Keychain/TCC re-prompt. A stable
 # identity keeps grants across cargo/tauri restarts.
+#
+# macOS blocks anything signed with a revoked certificate as malware, so those are skipped.
 set -euo pipefail
 
 IDENTITY_NAME="${ONLYVIBE_DEV_SIGNING_IDENTITY:-}"
@@ -18,6 +21,36 @@ list_identities() {
 identity_exists() {
   local name="$1"
   list_identities | grep -F "\"${name}\"" >/dev/null
+}
+
+# Only a clear "revoked" from Apple counts, so signing keeps working offline.
+is_revoked() {
+  local hash="$1" pem result
+  pem="$(mktemp)"
+  security find-certificate -a -Z -p 2>/dev/null | awk -v hash="$hash" '
+    /^SHA-1 hash: / { keep = ($3 == hash) }
+    /-----BEGIN/ { on = keep }
+    on { print }
+    /-----END/ { on = 0 }
+  ' >"$pem"
+  # macOS has no `timeout`; the alarm stops a check that hangs on a bad connection.
+  result="$(perl -e 'alarm 10; exec @ARGV' \
+    security verify-cert -c "$pem" -p codeSign -R ocsp -R require 2>&1 || true)"
+  rm -f "$pem"
+  [[ "$result" == *CERT_REVOKED* ]]
+}
+
+# Prints the SHA-1 of the first certificate with this name that is not revoked. A replaced
+# certificate keeps its name, so the name alone can point at the revoked one.
+usable_hash() {
+  local name="$1" hash
+  for hash in $(list_identities | grep -F "\"${name}\"" | awk '{ print $2 }'); do
+    if ! is_revoked "$hash"; then
+      printf '%s\n' "$hash"
+      return
+    fi
+  done
+  return 1
 }
 
 pin_identity() {
@@ -84,10 +117,16 @@ EOF
 }
 
 resolve() {
+  local hash
+
   if [[ -n "$IDENTITY_NAME" ]]; then
-    if identity_exists "$IDENTITY_NAME"; then
-      printf '%s\n' "$IDENTITY_NAME"
+    if hash="$(usable_hash "$IDENTITY_NAME")"; then
+      printf '%s\n' "$hash"
       return
+    fi
+    if identity_exists "$IDENTITY_NAME"; then
+      echo "error: Apple has revoked ONLYVIBE_DEV_SIGNING_IDENTITY='${IDENTITY_NAME}'" >&2
+      exit 1
     fi
     echo "error: ONLYVIBE_DEV_SIGNING_IDENTITY='${IDENTITY_NAME}' not found in the keychain" >&2
     exit 1
@@ -97,33 +136,41 @@ resolve() {
     local pinned
     pinned="$(tr -d '\r\n' <"$PIN_FILE")"
     if [[ -n "$pinned" ]] && identity_exists "$pinned"; then
-      printf '%s\n' "$pinned"
+      if hash="$(usable_hash "$pinned")"; then
+        printf '%s\n' "$hash"
+        return
+      fi
+      # The other certificates can belong to other teams, so do not switch to one unasked.
+      echo "warning: Apple has revoked \"${pinned}\"; using a plain local signature instead." >&2
+      echo "Keychain may ask for the OpenAI key again after each rebuild. To use another certificate, set ONLYVIBE_DEV_SIGNING_IDENTITY." >&2
+      printf '%s\n' "-"
       return
     fi
   fi
 
-  if identity_exists "$CREATED_NAME"; then
+  if hash="$(usable_hash "$CREATED_NAME")"; then
     pin_identity "$CREATED_NAME"
-    printf '%s\n' "$CREATED_NAME"
+    printf '%s\n' "$hash"
     return
   fi
 
   local apple
-  apple="$(list_identities | sed -n 's/.*"\(Apple Development: .*\)"/\1/p' | head -1 || true)"
-  if [[ -n "$apple" ]]; then
-    pin_identity "$apple"
-    printf '%s\n' "$apple"
-    return
-  fi
+  while IFS= read -r apple; do
+    if [[ -n "$apple" ]] && hash="$(usable_hash "$apple")"; then
+      pin_identity "$apple"
+      printf '%s\n' "$hash"
+      return
+    fi
+  done <<<"$(list_identities | sed -n 's/.*"\(Apple Development: .*\)"/\1/p')"
 
   echo "Creating local code-signing identity \"${CREATED_NAME}\" (one-time)…" >&2
   create_onlyvibe_dev_identity
-  if ! identity_exists "$CREATED_NAME"; then
+  if ! hash="$(usable_hash "$CREATED_NAME")"; then
     echo "error: failed to create \"${CREATED_NAME}\" code-signing identity" >&2
     exit 1
   fi
   pin_identity "$CREATED_NAME"
-  printf '%s\n' "$CREATED_NAME"
+  printf '%s\n' "$hash"
 }
 
 resolve

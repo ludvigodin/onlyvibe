@@ -58,7 +58,7 @@ npm install
 npm run tauri dev
 ```
 
-On macOS, `npm run tauri` signs each debug binary with a stable identity (your pinned Apple Development cert, or a local `OnlyVibe Dev` cert) so Keychain stops re-asking for the OpenAI key after every rebuild. Override with `ONLYVIBE_DEV_SIGNING_IDENTITY`.
+On macOS, `npm run tauri` signs each debug binary with a stable identity (your pinned Apple Development cert, or a local `OnlyVibe Dev` cert) so Keychain stops re-asking for the OpenAI key after every rebuild. If Apple has revoked the pinned certificate, macOS would block the app as malware, so the script warns and uses a plain local signature instead; Keychain may then ask again after a rebuild. Override with `ONLYVIBE_DEV_SIGNING_IDENTITY`.
 
 Optional environment variables:
 
