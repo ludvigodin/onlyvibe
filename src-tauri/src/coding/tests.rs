@@ -122,6 +122,38 @@ impl Fixture {
             .expect("no ready recommendation")
     }
 
+    fn idea_status(&self, object_id: &str) -> String {
+        let db = self.state.db.lock();
+        db.get_proposal_by_object(object_id)
+            .unwrap()
+            .unwrap()
+            .status
+    }
+
+    /// Leave accepted edits uncommitted, like a plan with `commit: false` does.
+    fn accept_uncommitted(&self, files: &[(&str, &str)]) {
+        self.generate();
+        let object_id = self.ready_object();
+        let proposal = {
+            let db = self.state.db.lock();
+            db.get_proposal_by_object(&object_id).unwrap().unwrap()
+        };
+        let mut hashes = BTreeMap::new();
+        for (path, text) in files {
+            fs::write(self.repo().join(path), text).unwrap();
+            hashes.insert(path.to_string(), git::sha256_hex(text.as_bytes()));
+        }
+        super::agents::implement::finalize(
+            &self.state,
+            &self.walk_id,
+            &proposal.id,
+            &object_id,
+            &hashes,
+            proposal.base_revision,
+        )
+        .unwrap();
+    }
+
     fn collect(&self, object_id: &str) -> apply::ApplyResult {
         let receipt = enqueue_proposal(&self.state, &self.walk_id, object_id).unwrap();
         if receipt.queued {
@@ -642,14 +674,30 @@ fn implement_cannot_leave_files_outside_the_plan() {
     let allowed = HashSet::from(["src/new.rs".to_string()]);
     fs::write(f.repo().join("src/new.rs"), "fn new() {}\n").unwrap();
     assert_eq!(
-        snapshot_dirty(repo, &allowed)
+        snapshot_dirty(repo, &allowed, &BTreeMap::new())
             .unwrap()
             .into_keys()
             .collect::<Vec<_>>(),
         ["src/new.rs"]
     );
     fs::write(f.repo().join("src/extra.rs"), "fn extra() {}\n").unwrap();
-    let error = snapshot_dirty(repo, &allowed).unwrap_err().to_string();
+    let snapshot = |ledger_text: &str| {
+        let hash = git::sha256_hex(ledger_text.as_bytes());
+        snapshot_dirty(
+            repo,
+            &allowed,
+            &BTreeMap::from([("src/extra.rs".into(), hash)]),
+        )
+    };
+    let error = snapshot_dirty(repo, &allowed, &BTreeMap::new())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("src/extra.rs"), "{error}");
+    // An earlier accepted edit is fine as long as this plan left it alone.
+    assert!(!snapshot("fn extra() {}\n")
+        .unwrap()
+        .contains_key("src/extra.rs"));
+    let error = snapshot("fn before() {}\n").unwrap_err().to_string();
     assert!(error.contains("src/extra.rs"), "{error}");
 }
 
@@ -714,7 +762,8 @@ fn discard_removes_new_plan_files_only() {
     let scopes = ["src/a.rs", "src/new.rs", "src/staged.rs", "src/intent.rs"]
         .map(String::from)
         .into();
-    let restored = restore_scoped_paths(f.repo().to_str().unwrap(), &scopes).unwrap();
+    let restored =
+        restore_scoped_paths(f.repo().to_str().unwrap(), &scopes, &BTreeMap::new()).unwrap();
     assert_eq!(restored.len(), 4);
     assert_eq!(git(f.repo(), &["status", "--porcelain"]), "?? src/mine.rs");
     assert_eq!(
@@ -773,11 +822,16 @@ fn new_cargo_project_commits_its_generated_lockfile() {
     };
 
     write();
-    assert_eq!(restore_scoped_paths(repo, &owned).unwrap().len(), 3);
+    assert_eq!(
+        restore_scoped_paths(repo, &owned, &BTreeMap::new())
+            .unwrap()
+            .len(),
+        3
+    );
     assert!(git(f.repo(), &["status", "--porcelain"]).is_empty());
 
     write();
-    let hashes = implement::snapshot_dirty(repo, &owned).unwrap();
+    let hashes = implement::snapshot_dirty(repo, &owned, &BTreeMap::new()).unwrap();
     implement::finalize(
         &f.state,
         &f.walk_id,
@@ -802,4 +856,181 @@ fn new_cargo_project_commits_its_generated_lockfile() {
     assert!(git(f.repo(), &["status", "--porcelain"]).is_empty());
     let editable = context::allowlisted_tracked_paths(f.repo()).unwrap();
     assert!(editable.contains("Cargo.toml") && !editable.contains("Cargo.lock"));
+}
+
+/// Two queued ideas where the first is built but a pre-commit hook rejects its commit. The hook
+/// is gone again when this returns, so whatever happens next is up to the queue.
+#[cfg(unix)]
+fn queue_with_a_rejected_commit() -> (Fixture, Vec<String>) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = setup();
+    let hook = f.repo().join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\necho lint failed >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    f.generate();
+    let ideas: Vec<String> = f
+        .state
+        .db
+        .lock()
+        .proposal_meta_for_walk(&f.walk_id)
+        .unwrap()
+        .into_keys()
+        .take(2)
+        .collect();
+    for id in &ideas {
+        assert!(enqueue_proposal(&f.state, &f.walk_id, id).unwrap().queued);
+    }
+    drain_queue(&f.state, &f.walk_id, |_| {}).unwrap();
+    assert_eq!(f.idea_status(&ideas[0]), "done");
+    assert_eq!(f.idea_status(&ideas[1]), "queued");
+    assert_eq!(f.walk().score, world::PROPOSAL_REWARD);
+    let waiting = |f: &Fixture| f.walk().recovery_status.unwrap_or_default();
+    assert!(waiting(&f).contains("lint failed"), "{}", waiting(&f));
+
+    // Retrying while the hook still fails keeps the edits, the queue and the reason.
+    let mut outcomes = Vec::new();
+    drain_queue(&f.state, &f.walk_id, |r| outcomes.push(r.success)).unwrap();
+    assert_eq!(outcomes, [false]);
+    assert!(waiting(&f).contains("lint failed"), "{}", waiting(&f));
+    assert_eq!(f.idea_status(&ideas[1]), "queued");
+    fs::remove_file(&hook).unwrap();
+    (f, ideas)
+}
+
+#[cfg(unix)]
+#[test]
+fn queue_retries_a_rejected_commit_then_continues() {
+    let (f, ideas) = queue_with_a_rejected_commit();
+    drain_queue(&f.state, &f.walk_id, |_| {}).unwrap();
+    assert_eq!(f.idea_status(&ideas[1]), "done");
+    assert_eq!(f.walk().recovery_status, None);
+    assert_eq!(git(f.repo(), &["rev-list", "--count", "HEAD"]), "3");
+    assert!(git(f.repo(), &["status", "--porcelain"]).is_empty());
+    assert_eq!(
+        f.walk().score,
+        2 * (world::PROPOSAL_REWARD + world::COMMIT_REWARD)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn queue_continues_after_the_user_settles_a_rejected_commit() {
+    for settle in [
+        &["commit", "-am", "committed by hand"][..],
+        &["reset", "--hard", "-q"][..],
+    ] {
+        let (f, ideas) = queue_with_a_rejected_commit();
+        git(f.repo(), settle);
+        drain_queue(&f.state, &f.walk_id, |_| {}).unwrap();
+        assert_eq!(f.idea_status(&ideas[1]), "done", "after git {settle:?}");
+        assert!(git(f.repo(), &["status", "--porcelain"]).is_empty());
+        assert_eq!(
+            f.walk().score,
+            2 * world::PROPOSAL_REWARD + world::COMMIT_REWARD,
+            "only OnlyVibe's own commit earns the bonus"
+        );
+    }
+}
+
+#[test]
+fn next_idea_accepts_and_commits_earlier_uncommitted_edits() {
+    let f = setup();
+    f.accept_uncommitted(&[("README.md", "# Fixture\n\nMore.\n")]);
+    f.generate();
+    let next = f.collect(&f.ready_object());
+    assert!(next.commit_hash.is_some(), "{}", next.message);
+    assert_eq!(
+        git(f.repo(), &["show", "--name-only", "--format=", "HEAD"]),
+        "README.md\nsrc/a.rs\nsrc/b.ts"
+    );
+}
+
+#[test]
+fn discard_returns_to_earlier_accepted_edits() {
+    use super::recovery::{discard_failed_edits, retry_failed_proposal};
+
+    // `src/b.ts` only exists as an accepted new file; HEAD has never seen it.
+    let repo = init_fixture_repo();
+    git(repo.path(), &["rm", "-q", "src/b.ts"]);
+    git(repo.path(), &["commit", "-qm", "drop b"]);
+    let f = setup_in(repo);
+    // As large as an owned file may be, so any edit by the next idea is rejected after the write.
+    let full = "x".repeat(2 * context::MAX_FILE_BYTES - 1) + "\n";
+    let accepted = [("src/a.rs", full.as_str()), ("src/b.ts", "accepted\n")];
+    f.accept_uncommitted(&accepted);
+    f.generate();
+    let idea = f.ready_object();
+    let read = |path: &str| fs::read_to_string(f.repo().join(path)).unwrap();
+
+    for agent_deletes_b in [false, true] {
+        let failed = f.collect(&idea);
+        assert!(failed.message.contains("size limit"), "{}", failed.message);
+        assert_eq!(f.idea_status(&idea), "failed");
+        for (path, text) in accepted {
+            assert_ne!(read(path), text, "the agent edited {path}");
+        }
+        if agent_deletes_b {
+            fs::remove_file(f.repo().join("src/b.ts")).unwrap();
+        }
+
+        let discard = discard_failed_edits(&f.state, &f.walk_id, &idea).unwrap();
+        assert!(discard.success, "{}", discard.message);
+        assert_eq!(discard.restored_paths, ["src/a.rs", "src/b.ts"]);
+        for (path, text) in accepted {
+            assert!(read(path) == text, "{path} lost its accepted edit");
+        }
+        assert!(
+            retry_failed_proposal(&f.state, &f.walk_id, &idea)
+                .unwrap()
+                .success
+        );
+    }
+}
+
+#[test]
+fn discard_without_a_saved_copy_changes_nothing() {
+    use super::recovery::discard_failed_edits;
+
+    let f = setup();
+    f.accept_uncommitted(&[("src/a.rs", "fn a() { accepted() }\n")]);
+    f.generate();
+    let idea = f.ready_object();
+    let plan =
+        r#"{"goal":"g","steps":[],"paths":["src/a.rs","src/b.ts"],"verify":[],"commit":true}"#;
+    let discard = || discard_failed_edits(&f.state, &f.walk_id, &idea);
+    let status = || git(f.repo(), &["status", "--porcelain"]);
+    {
+        let db = f.state.db.lock();
+        let proposal = db.get_proposal_by_object(&idea).unwrap().unwrap();
+        db.board_set_fact(&f.walk_id, &format!("plan:{}", proposal.id), plan, "test")
+            .unwrap();
+        db.board_fail_task(&proposal.id, "failed before the agent ran")
+            .unwrap();
+    }
+
+    // The agent never touched the accepted edit, so there is nothing to put back.
+    let untouched = discard().unwrap();
+    assert!(untouched.success, "{}", untouched.message);
+    assert_eq!(status(), "M src/a.rs");
+
+    // An agent deleted and staged it, but an older version of OnlyVibe saved no copy.
+    git(f.repo(), &["rm", "-qf", "src/a.rs"]);
+    fs::write(f.repo().join("src/b.ts"), "agent\n").unwrap();
+    let before = status();
+    let error = discard().unwrap_err().to_string();
+    assert!(error.contains("src/a.rs"), "{error}");
+    assert_eq!(status(), before);
+
+    // With a copy, both the file and the index recover.
+    let saved = BTreeMap::from([("src/a.rs".into(), b"fn a() { accepted() }\n".to_vec())]);
+    f.state
+        .db
+        .lock()
+        .save_accepted_files(&f.walk_id, &saved)
+        .unwrap();
+    let restored = discard().unwrap();
+    assert!(restored.success, "{}", restored.message);
+    assert_eq!(status(), "M src/a.rs");
 }

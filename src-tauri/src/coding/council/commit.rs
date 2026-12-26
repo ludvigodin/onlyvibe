@@ -2,7 +2,10 @@
 //! path-limited Git commit, strict verification, then finalize (+100 once). Triggered when the
 //! agreed plan has `commit: true` after a successful verify — there is no world Commit portal.
 
-use crate::coding::{check_workspace, load_walk_and_repo, reconcile_walk, sync_head_if_clean};
+use crate::coding::{
+    check_workspace, load_walk_and_repo, reconcile_walk, repin_to_current_head_locked,
+    sync_head_if_clean,
+};
 use crate::error::{AppError, AppResult};
 use crate::git;
 use crate::persistence::CodeCommitBatchRow;
@@ -59,6 +62,51 @@ fn current_counts(state: &AppState, walk_id: &str) -> AppResult<(i64, i64)> {
         .get_walk(walk_id)?
         .ok_or_else(|| AppError::NotFound("walk not found".into()))?;
     Ok((walk.score, db.pending_coding_applications(walk_id)?))
+}
+
+/// Tell the player why the queue is waiting on a commit. The HUD offers Retry for this status.
+fn note_commit_waiting(state: &AppState, walk_id: &str, message: &str) -> AppResult<()> {
+    let reason: String = message.trim().chars().take(400).collect();
+    state.db.lock().set_recovery_status(
+        walk_id,
+        Some(&format!("Commit waiting for retry: {reason}")),
+    )
+}
+
+/// Settle a commit that failed earlier so the queue can continue: retry it, or accept what the
+/// user did about it in Git. Returns `None` when no commit is open.
+pub fn settle_open_batch(
+    state: &AppState,
+    session_id: &str,
+) -> AppResult<Option<ExecuteActionResult>> {
+    let (walk, repo) = load_walk_and_repo(state, session_id)?;
+    state.with_repo_lock(&repo.path, || {
+        let open = state.db.lock().open_commit_batches(session_id)?;
+        if walk.coding_paused || open.is_empty() {
+            return Ok(None);
+        }
+        let outcome = if git::status_entries(Path::new(&repo.path))?.is_empty() {
+            // Nothing left to commit: the edits were committed or thrown away by hand, or our own
+            // commit landed right before a crash.
+            let settled = repin_to_current_head_locked(state, session_id);
+            let (score, pending) = current_counts(state, session_id)?;
+            let message = match &settled {
+                Ok(_) => "The pending commit was already settled in Git".to_string(),
+                Err(e) => e.to_string(),
+            };
+            result(settled.is_ok(), None, message, Some(score), Some(pending))
+        } else {
+            commit_pending_under_lock(state, session_id, &repo.path, &repo.id)?
+        };
+        if !outcome.success {
+            note_commit_waiting(state, session_id, &outcome.message)?;
+        }
+        let _ = state
+            .db
+            .lock()
+            .board_post(session_id, "system", "commit", &outcome.message);
+        Ok(Some(outcome))
+    })
 }
 
 /// Commit the applied ledger. Caller must already hold the repo lock (e.g. from apply).
@@ -200,7 +248,9 @@ fn commit_locked(
                             &now_rfc3339(),
                         )?;
                     }
-                    return reply(false, None, format!("Git commit failed: {e}"));
+                    let message = format!("Git commit failed: {e}");
+                    note_commit_waiting(state, session_id, &message)?;
+                    return reply(false, None, message);
                 }
             }
         }

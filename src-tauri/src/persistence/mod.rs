@@ -52,7 +52,7 @@ fn require_coding(mode: String, walk: WalkRow) -> AppResult<WalkRow> {
     }
 }
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub struct Database {
     conn: Connection,
@@ -100,7 +100,7 @@ impl Database {
 
     /// Versioned migrations, each applied once in order.
     fn migrate(&self) -> AppResult<()> {
-        const MIGRATIONS: [(i64, &str); 5] = [
+        const MIGRATIONS: [(i64, &str); 6] = [
             (1, include_str!("../../migrations/001_init.sql")),
             (2, include_str!("../../migrations/002_coding.sql")),
             (
@@ -109,6 +109,7 @@ impl Database {
             ),
             (4, include_str!("../../migrations/004_agent_board.sql")),
             (5, include_str!("../../migrations/005_proposal_card.sql")),
+            (6, include_str!("../../migrations/006_accepted_files.sql")),
         ];
         for (version, sql) in MIGRATIONS {
             if self.schema_version()? >= version {
@@ -558,6 +559,7 @@ mod tests {
             "code_commit_batches",
             "code_commit_members",
             "generation_jobs",
+            "accepted_files",
         ] {
             assert!(table_exists(&db, table), "{table}");
         }

@@ -448,6 +448,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
             : s.lastCommitHash,
         };
       });
+    } else if (result.success && result.commitHash) {
+      // A commit that failed earlier went through; the refresh below brings the rest.
+      set({ lastCommitHash: result.commitHash, error: null });
     } else if (!result.success) {
       const missingOpenCode = result.message === "needs_opencode";
       set((s) => ({

@@ -641,6 +641,35 @@ impl Database {
         Ok(())
     }
 
+    /// Replace the walk's saved copies of accepted, uncommitted files.
+    pub fn save_accepted_files(
+        &self,
+        walk_id: &str,
+        files: &BTreeMap<String, Vec<u8>>,
+    ) -> AppResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM accepted_files WHERE walk_id=?1",
+            params![walk_id],
+        )?;
+        for (path, bytes) in files {
+            tx.execute(
+                "INSERT INTO accepted_files (walk_id, path, bytes) VALUES (?1,?2,?3)",
+                params![walk_id, path, bytes],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn accepted_files(&self, walk_id: &str) -> AppResult<BTreeMap<String, Vec<u8>>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, bytes FROM accepted_files WHERE walk_id=?1")?;
+        let rows = stmt.query_map(params![walk_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// After implement: insert applied ledger rows for each path and award points once.
     pub fn finalize_implement(
         &self,
@@ -691,6 +720,10 @@ impl Database {
                 ],
             )?;
         }
+        tx.execute(
+            "DELETE FROM accepted_files WHERE walk_id=?1",
+            params![walk_id],
+        )?;
         tx.execute(
             "UPDATE walks SET score = score + ?1, workspace_revision = COALESCE(workspace_revision, 0) + 1,
                     recovery_status = NULL, updated_at=?2 WHERE id=?3",

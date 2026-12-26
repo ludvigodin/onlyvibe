@@ -119,6 +119,11 @@ function isHeadMovedMessage(text: string): boolean {
   return text.includes("HEAD changed outside OnlyVibe");
 }
 
+/** The queue is waiting on a Git commit, which Retry attempts again. */
+function isCommitRecovery(text: string): boolean {
+  return /^(git |pending )?commit\b/i.test(text);
+}
+
 function FailedCollectPanel({
   proposal,
   onDiscard,
@@ -288,9 +293,10 @@ export function HUD() {
     (error != null && isHeadMovedMessage(error)) ||
     (generationStatus != null && isHeadMovedMessage(generationStatus));
   const showRetry =
-    generationStatus != null &&
-    generationStatus !== "paused" &&
-    generationStatus !== "ready";
+    (recoveryStatus != null && isCommitRecovery(recoveryStatus)) ||
+    (generationStatus != null &&
+      generationStatus !== "paused" &&
+      generationStatus !== "ready");
   const flowPct = Math.min(
     100,
     (walkSpeed / Math.max(0.1, maxWalkSpeed)) * 100,

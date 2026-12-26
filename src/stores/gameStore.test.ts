@@ -106,6 +106,27 @@ async function testQueueReceipts() {
       [["second", "queued"]],
     );
 
+    // A commit that failed earlier can go through later, without an idea attached.
+    await emit("proposal-result", {
+      sessionId: "walk",
+      result: { ...receipt(""), queued: false, commitHash: "def456" },
+    });
+    assert.equal(store().lastCommitHash, "def456");
+
+    // A commit that landed but failed verification is an error, not a success.
+    await emit("proposal-result", {
+      sessionId: "walk",
+      result: {
+        ...receipt(""),
+        success: false,
+        queued: false,
+        message: "Commit verification failed",
+        commitHash: "bad789",
+      },
+    });
+    assert.equal(store().lastCommitHash, "def456");
+    assert.equal(store().error, "Commit verification failed");
+
     // A world snapshot can settle the queue even when a completion event was missed.
     liveObjects = [];
     score = 20;

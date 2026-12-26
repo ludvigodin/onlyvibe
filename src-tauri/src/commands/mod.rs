@@ -637,7 +637,7 @@ pub fn set_coding_paused(
     Ok(())
 }
 
-/// Explicitly retry failed generation jobs for the current revision.
+/// Explicitly retry failed generation jobs for the current revision, and a commit that failed.
 #[tauri::command]
 pub fn retry_generation(
     app: AppHandle,
@@ -652,6 +652,7 @@ pub fn retry_generation(
         db.reset_failed_generation_jobs(&walk.id, walk.workspace_revision)?;
         walk
     };
+    kick_proposal_queue(&app, &state, &walk.id);
     kick_generation(&app, &walk, walk.position_x, walk.position_z);
     Ok(())
 }

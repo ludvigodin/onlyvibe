@@ -14,6 +14,8 @@ OnlyVibe is **coding-only**. There is no text-collecting mode.
 
 Anything unexpected (HEAD or branch moved, files changed outside OnlyVibe, staged changes, an operation in progress) blocks generation, apply and commit instead of guessing; interrupted work is recovered or blocked on the next load.
 
+If Git rejects a commit, for example because a pre-commit hook fails, the queue waits and the HUD shows why. Fix the cause and press **Retry**, or commit or discard the edits in Git yourself and press **Retry** to move on.
+
 ## Architecture
 
 OnlyVibe is three layers:
@@ -39,7 +41,7 @@ Only tracked, regular, UTF-8 files with an allowlisted source extension are read
 
 ## What agents can change
 
-Agents may edit or create only the files named in the agreed plan. Plans can use the source extensions above plus four setup files: `package.json`, `Cargo.toml`, `pyproject.toml` and `go.mod`. Lockfiles that project tools generate for a planned setup file are committed with it. Dotfiles and other config files are off limits. A new file also needs a path that is unused, not ignored by Git, and not behind a symlink. Any other change, including a rename or deletion, blocks the commit. Discarding a failed attempt restores the plan's existing files and deletes its new ones.
+Agents may edit or create only the files named in the agreed plan. Plans can use the source extensions above plus four setup files: `package.json`, `Cargo.toml`, `pyproject.toml` and `go.mod`. Lockfiles that project tools generate for a planned setup file are committed with it. Dotfiles and other config files are off limits. A new file also needs a path that is unused, not ignored by Git, and not behind a symlink. Any other change, including a rename or deletion, blocks the commit. Discarding a failed attempt restores the plan's existing files and deletes its new ones; files that already held an accepted, uncommitted edit go back to that edit.
 
 Verification runs your project's own checks on your machine, such as `cargo test` or the `test` script in `package.json`. Agents can edit those scripts, so only walk in projects where you are comfortable running agent-written code.
 
@@ -77,6 +79,6 @@ npm run build
 
 ## Data
 
-- The database lives in the app data directory, not inside repositories. It holds walks, proposals, the apply/commit journals and generation jobs.
+- The database lives in the app data directory, not inside repositories. It holds walks, proposals, the apply/commit journals, generation jobs, and temporary copies of accepted, uncommitted files that a running idea may change.
 - Databases from earlier text-collecting versions are upgraded in place (a one-time `.pre-coding.bak` copy is made). Their text-collection tables are dropped, and those old walks cannot be opened; start a new walk instead.
 - OnlyVibe never writes `.walkvibe/` or `.onlyvibe/` files or any commit other than your applied source edits.

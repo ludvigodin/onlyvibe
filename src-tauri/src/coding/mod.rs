@@ -165,20 +165,20 @@ pub fn repin_to_current_head(state: &AppState, walk_id: &str) -> AppResult<Strin
 /// Like [`repin_to_current_head`], but the caller already holds the repository lock.
 /// When the tree is clean, HEAD is moved automatically — no manual reconcile step.
 pub fn repin_to_current_head_locked(state: &AppState, walk_id: &str) -> AppResult<String> {
-    if let Some(msg) = reconcile_walk(state, walk_id)? {
-        return Err(AppError::UnsafeGitState(format!(
-            "cannot continue on the new HEAD while recovery is blocked: {msg}"
-        )));
-    }
-    let walk = {
+    // Finish our own commit if it landed. A batch that stays open is abandoned below, once the
+    // clean tree proves that none of its edits are left to commit.
+    reconcile_walk(state, walk_id)?;
+    let (walk, batch_open) = {
         let db = state.db.lock();
         if !db.unfinished_applications(walk_id)?.is_empty() {
             return Err(AppError::UnsafeGitState(
                 "unfinished apply journals are still open; recover or leave this walk first".into(),
             ));
         }
-        db.get_walk(walk_id)?
-            .ok_or_else(|| AppError::NotFound("walk not found".into()))?
+        let walk = db
+            .get_walk(walk_id)?
+            .ok_or_else(|| AppError::NotFound("walk not found".into()))?;
+        (walk, !db.open_commit_batches(walk_id)?.is_empty())
     };
     let pinned_ref = walk
         .pinned_ref
@@ -202,20 +202,20 @@ pub fn repin_to_current_head_locked(state: &AppState, walk_id: &str) -> AppResul
         )));
     }
     let head = git::head_commit(&root)?;
-    if head == expected_head {
+    let entries = git::status_entries(&root)?;
+    if head == expected_head && !(batch_open && entries.is_empty()) {
         return Ok(head);
     }
     if let Some(op) = git::operation_in_progress(&root)? {
         return Err(AppError::UnsafeGitState(format!("a {op} is in progress")));
     }
-    let entries = git::status_entries(&root)?;
     if !entries.is_empty() {
         return Err(AppError::UnsafeGitState(format!(
             "working tree is not clean ({} changed path(s)); commit or restore them, or leave walk and start fresh",
             entries.len()
         )));
     }
-    // Clean tree + new HEAD: just move the pin (and drop any ledger that is already in HEAD).
+    // Clean tree: move the pin, and drop any ledger or open batch that has nothing left to commit.
     let now = now_rfc3339();
     let db = state.db.lock();
     db.repin_walk_head(walk_id, &head, &now)?;

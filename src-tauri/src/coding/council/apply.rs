@@ -8,6 +8,7 @@ use super::{deliberate, MAX_COUNCILS};
 use crate::coding::agents::implement;
 use crate::coding::agents::verify::{self, VerifyResult};
 use crate::coding::context;
+use crate::coding::recovery::save_accepted_files;
 use crate::coding::{check_workspace, load_walk_and_repo, reconcile_walk, sync_head_if_clean};
 use crate::error::{AppError, AppResult};
 use crate::persistence::{BoardTask, Database};
@@ -155,6 +156,19 @@ impl ApplyResult {
     }
 }
 
+/// Outcome of settling an earlier commit; it belongs to the walk rather than to one idea.
+impl From<commit::ExecuteActionResult> for ApplyResult {
+    fn from(settled: commit::ExecuteActionResult) -> Self {
+        Self {
+            success: settled.success,
+            score: settled.score,
+            pending_count: settled.pending_count,
+            commit_hash: settled.commit_hash,
+            ..Self::failure("", settled.message)
+        }
+    }
+}
+
 /// Put a ready recommendation on the agent queue (idempotent if already queued).
 pub fn enqueue_proposal(
     state: &AppState,
@@ -290,12 +304,21 @@ pub fn process_one_queued(state: &AppState, session_id: &str) -> AppResult<Optio
     Ok(Some(result))
 }
 
-/// Process queued proposals on the background worker and report each completion.
+/// Settle a commit left open by an earlier failure, then process queued proposals on the
+/// background worker and report each completion.
 pub fn drain_queue(
     state: &AppState,
     session_id: &str,
     mut on_result: impl FnMut(ApplyResult),
 ) -> AppResult<()> {
+    if let Some(settled) = commit::settle_open_batch(state, session_id)? {
+        let settled = ApplyResult::from(settled);
+        let succeeded = settled.success;
+        on_result(settled);
+        if !succeeded {
+            return Ok(());
+        }
+    }
     while let Some(result) = process_one_queued(state, session_id)? {
         if result.queued {
             break;
@@ -439,7 +462,9 @@ fn run_claimed_pipeline(
         }
 
         let allowed: HashSet<String> = owned.into_iter().collect();
-        if let Err(e) = implement::write_changes(repo_path, &walk.seed, &title, &plan, None) {
+        if let Err(e) = save_accepted_files(state, walk_id, repo_path, &allowed, &ledger)
+            .and_then(|()| implement::write_changes(repo_path, &walk.seed, &title, &plan, None))
+        {
             let err = e.to_string();
             let db = state.db.lock();
             let _ = db.board_release_locks(task.id);
@@ -551,7 +576,7 @@ fn run_claimed_pipeline(
             let _ = db.board_clear_fact(walk_id, &verify_fail_key(&proposal_id));
         }
 
-        let path_hashes = match implement::snapshot_dirty(repo_path, &allowed) {
+        let path_hashes = match implement::snapshot_dirty(repo_path, &allowed, &ledger) {
             Ok(h) => h,
             Err(e) => {
                 let db = state.db.lock();

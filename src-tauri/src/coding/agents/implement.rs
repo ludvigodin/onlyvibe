@@ -48,10 +48,12 @@ pub fn write_changes(
     }
 }
 
-/// Snapshot in-place edits and new files, all of which must be covered by locks.
+/// Snapshot in-place edits and new files, all of which must be covered by locks. Files that still
+/// match `ledger` are accepted edits from an earlier plan that nobody has committed yet.
 pub fn snapshot_dirty(
     repo_path: &str,
     allowed_paths: &HashSet<String>,
+    ledger: &BTreeMap<String, String>,
 ) -> AppResult<BTreeMap<String, String>> {
     let root = Path::new(repo_path);
     let mut path_hashes = BTreeMap::new();
@@ -62,14 +64,24 @@ pub fn snapshot_dirty(
                 entry.path, entry.x, entry.y
             )));
         }
-        if !path_allowed(&entry.path, allowed_paths) {
+        let earlier = ledger.get(&entry.path);
+        if earlier.is_none() && !path_allowed(&entry.path, allowed_paths) {
             return Err(AppError::UnsafeGitState(format!(
                 "implement touched unlocked path {}",
                 entry.path
             )));
         }
-        let bytes = context::read_owned_file(root, &entry.path)?;
-        path_hashes.insert(entry.path, git::sha256_hex(&bytes));
+        let hash = git::sha256_hex(&context::read_owned_file(root, &entry.path)?);
+        if earlier == Some(&hash) {
+            continue;
+        }
+        if !path_allowed(&entry.path, allowed_paths) {
+            return Err(AppError::UnsafeGitState(format!(
+                "implement changed {}, an earlier uncommitted edit outside this plan",
+                entry.path
+            )));
+        }
+        path_hashes.insert(entry.path, hash);
     }
     if path_hashes.is_empty() {
         return Err(AppError::msg("implement produced no file changes"));
@@ -130,7 +142,7 @@ fn fixture_write(repo_path: &str, plan: &AgreedPlan) -> AppResult<()> {
     Ok(())
 }
 
-fn atomic_write(target: &Path, bytes: &[u8]) -> AppResult<()> {
+pub fn atomic_write(target: &Path, bytes: &[u8]) -> AppResult<()> {
     let dir = target
         .parent()
         .ok_or_else(|| AppError::msg("target has no parent"))?;

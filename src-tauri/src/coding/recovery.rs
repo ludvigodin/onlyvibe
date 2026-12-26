@@ -1,12 +1,13 @@
 //! Recover from failed collect: retry the proposal orb or discard agent-edited paths.
 
+use super::agents::implement::atomic_write;
 use super::council::AgreedPlan;
 use super::{check_workspace, context, load_walk_and_repo, reconcile_walk};
 use crate::error::{AppError, AppResult};
 use crate::git;
 use crate::state::AppState;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -50,8 +51,67 @@ fn parse_plan_paths(raw: &str) -> AppResult<HashSet<String>> {
     Ok(context::with_lockfiles(&paths).into_iter().collect())
 }
 
-/// Path-scoped `git restore` / removal of new files under the plan paths only.
-pub fn restore_scoped_paths(repo_path: &str, scopes: &HashSet<String>) -> AppResult<Vec<String>> {
+/// Copy the accepted, uncommitted files that a plan may change, right before an agent runs. Git has
+/// no other version of them, so `discard_failed_edits` needs these copies.
+pub fn save_accepted_files(
+    state: &AppState,
+    walk_id: &str,
+    repo_path: &str,
+    scopes: &HashSet<String>,
+    ledger: &BTreeMap<String, String>,
+) -> AppResult<()> {
+    let mut files = BTreeMap::new();
+    for (path, hash) in ledger.iter().filter(|(path, _)| path_scoped(path, scopes)) {
+        let bytes = context::read_owned_file(Path::new(repo_path), path)?;
+        if &git::sha256_hex(&bytes) != hash {
+            return Err(AppError::UnsafeGitState(format!(
+                "{path} was modified outside OnlyVibe"
+            )));
+        }
+        files.insert(path.clone(), bytes);
+    }
+    state.db.lock().save_accepted_files(walk_id, &files)
+}
+
+/// Put accepted, uncommitted files under the plan paths back to their accepted version. Changes
+/// nothing at all when one of them has no saved copy.
+fn restore_accepted_files(
+    repo_path: &str,
+    scopes: &HashSet<String>,
+    ledger: &BTreeMap<String, String>,
+    saved: &BTreeMap<String, Vec<u8>>,
+) -> AppResult<Vec<String>> {
+    let root = Path::new(repo_path);
+    let mut changed = Vec::new();
+    for (path, hash) in ledger.iter().filter(|(path, _)| path_scoped(path, scopes)) {
+        let accepted = |bytes: &[u8]| &git::sha256_hex(bytes) == hash;
+        if context::read_owned_file(root, path).is_ok_and(|bytes| accepted(&bytes)) {
+            continue;
+        }
+        let bytes = saved
+            .get(path)
+            .filter(|bytes| accepted(bytes))
+            .ok_or_else(|| {
+                AppError::msg(format!(
+                    "{path} also holds an earlier accepted edit that was never committed, and there \
+                     is no saved copy of it. Nothing was discarded; sort this file out in Git."
+                ))
+            })?;
+        changed.push((path, bytes));
+    }
+    for (path, bytes) in &changed {
+        atomic_write(&root.join(path), bytes)?;
+    }
+    Ok(changed.into_iter().map(|(path, _)| path.clone()).collect())
+}
+
+/// Path-scoped `git restore` / removal of new files under the plan paths only. Files on the ledger
+/// keep their content: HEAD does not have their accepted version.
+pub fn restore_scoped_paths(
+    repo_path: &str,
+    scopes: &HashSet<String>,
+    ledger: &BTreeMap<String, String>,
+) -> AppResult<Vec<String>> {
     if scopes.is_empty() {
         return Ok(Vec::new());
     }
@@ -59,6 +119,15 @@ pub fn restore_scoped_paths(repo_path: &str, scopes: &HashSet<String>) -> AppRes
     let mut restored = Vec::new();
     for entry in git::status_entries(root)? {
         if !path_scoped(&entry.path, scopes) {
+            continue;
+        }
+        if ledger.contains_key(&entry.path) {
+            if !matches!(entry.x, ' ' | '?') {
+                git::run_git_bytes(
+                    Some(root),
+                    &["--literal-pathspecs", "reset", "-q", "--", &entry.path],
+                )?;
+            }
             continue;
         }
         if entry.is_new_file() {
@@ -178,8 +247,7 @@ pub fn discard_failed_edits(
     };
 
     let (restored, blocked) = state.with_repo_lock(&repo.path, || {
-        let restored = restore_scoped_paths(&repo.path, &scopes)?;
-        let (current, ledger, locks) = {
+        let (current, ledger, locks, saved) = {
             let db = state.db.lock();
             let current = db
                 .get_walk(&walk.id)?
@@ -188,8 +256,11 @@ pub fn discard_failed_edits(
                 current,
                 db.applied_ledger(&walk.id)?,
                 db.board_active_lock_paths(&walk.id)?,
+                db.accepted_files(&walk.id)?,
             )
         };
+        let mut restored = restore_accepted_files(&repo.path, &scopes, &ledger, &saved)?;
+        restored.extend(restore_scoped_paths(&repo.path, &scopes, &ledger)?);
         let blocked = match check_workspace(&repo.path, &current, &ledger, &locks) {
             Err(error) => Some(error.to_string()),
             Ok(_) => reconcile_walk(state, &walk.id)?,
